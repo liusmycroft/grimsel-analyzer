@@ -13,14 +13,22 @@ It ships two binaries:
 - **`grimsel-analyzer`** — command-line analyzer for access summaries, static defect checks, data perimeter verification, and CI policy-diff gates.
 - **`grimsel-analyzer-service`** — asynchronous HTTP/SSE analysis service with bounded solver concurrency, persistent findings tracking, and built-in Grimsel presets.
 
-## How It Works
+## Architecture & How It Works
 
-Grimsel Analyzer compiles Dogwood temporal policies (`.dw`), Cedar action schemas (`.cedarschema`), and event schemas (`.dwschema`) into symbolic constraints solved by the [cvc5](https://cvc5.github.io/) SMT solver.
+![Grimsel Analyzer Architecture](docs/assets/architecture-en.svg)
 
-- **Layered verification**: combines fast cold-start folding, conservative over-approximation, exact decidable solving for common temporal patterns (rate limits, rolling windows, distinct-actor thresholds), and bounded-history verification (`--max-history`) for complex nested relations, while always reporting the exact proof scope.
-- **Three-layer access summaries**: computes what a policy allows at cold start (`Sigma_zero`), what it can ever allow across all histories (`Sigma_may`), and what it allows together with temporal prerequisites (`Sigma_cond`), with optional Cedar ceiling export.
-- **Perimeter & defect analysis**: verifies four-dimensional data perimeters (identity, resource, network, and information flow), flags six temporal policy defects, and compares policy versions for no-new-access, equivalence, and disjointness.
-- **Native counterexample replay**: every candidate violation is replayed against the official Dogwood engine (`=1.2.0`) before being reported as a confirmed counterexample.
+Grimsel Analyzer compiles Dogwood temporal policies (`.dw`), Cedar action schemas (`.cedarschema`), event schemas (`.dwschema`), and optional Global Registry snapshots (`registry.toml` or Security Model Bundles) into symbolic constraints solved by the [cvc5](https://cvc5.github.io/) SMT solver:
+
+- **Apps & Scenarios (`grimsel-analyzer` CLI / CI Pipelines / Console)**: Covers CI no-new-access policy gates, four-dimensional safety perimeter proofs (identity, resource, network, and information flow), six static temporal policy defect checks, three-layer access summaries (`Sigma_zero`, `Sigma_may`, `Sigma_cond`, with optional Cedar ceiling export), and policy equivalence / disjointness checks.
+- **Core Services (`grimsel-analyzer-service` / Verification Engine)**: Provides an async `/v1/analyzer/*` HTTP/SSE verification service backed by a layered symbolic solver (cold-start folding, conservative over-approximation, exact decidable temporal solving, and bounded-history verification via `--max-history`, defaulting to `partitioned` mode for Grimsel). Every candidate violation is replayed on the official Dogwood engine (`=1.2.0`) before being reported, alongside `model_hash` and Global Registry consistency checks.
+- **Infrastructure & Foundation**: Built on Dogwood (`=1.2.0`), Cedar (`cedar-policy` / `cedar-policy-symcc`), the `cvc5` SMT solver with a bounded worker pool, an embedded Grimsel v2.1.0 schema snapshot, and `redb` persistent storage for findings tracking.
+
+## How the Three Components Work Together
+
+![Grimsel Three-Component Collaboration](docs/assets/collaboration-en.svg)
+
+- **Pre-Rollout Verification Loop (`Grimsel ↔ Grimsel Analyzer`)**: Whenever the Global Registry or `.dw` policy pack changes, **Grimsel** compiles an immutable Security Model Bundle (`model_hash`). **Grimsel Analyzer** fetches `GET /v1/verification/bundle` with an `Admin Key`, runs partitioned temporal SMT checks (`cvc5`) for policy validation, no-new-access diffs, and 4D safety perimeters, and returns a gate verdict (with concrete counterexample traces on failure) before production rollout.
+- **Runtime Enforcement Loop (`Grimsel ↔ Grimsel Box`)**: Verified models govern AI agents running inside **Grimsel Box** OS-level sandboxes. Every intercepted action calls `dbox-server` (`POST /v1/decide`) fail-closed and reports execution outcomes and file digests (`POST /v1/record`), while `dbox-redactor` (optional) scans mounted outbox files read-only (`:ro`) for controlled release.
 
 ## Prerequisites & Installation
 
@@ -101,7 +109,7 @@ export GRIMSEL_ANALYZER_API_TOKEN="<your-analyzer-api-token>"
   --db-path ./grimsel-analyzer-service.redb
 ```
 
-When `--grimsel-url` is configured, `--engine` defaults to `partitioned` (overridable via `--engine <partitioned|global>` or per-job `options.engine_mode`), and omitted `policy`, `schema`, `event_schema`, or `registry` fields on `POST /v1/analyzer/jobs` are fetched atomically from Grimsel `GET /v1/verification/bundle` (verifying `model_hash`, `schema_version`, `documents`, `document_spans`, and World Registry consistency, falling back to legacy endpoints or the embedded Grimsel schema snapshot when unavailable). Omitted `schema` / `event_schema` on `POST /v1/analyzer/explain` also resolve from `--grimsel-url` (falling back to the embedded snapshot), while `policy` is required. Three built-in 4D white-box set-inclusion perimeter presets are available out of the box:
+When `--grimsel-url` is configured, `--engine` defaults to `partitioned` (overridable via `--engine <partitioned|global>` or per-job `options.engine_mode`), and omitted `policy`, `schema`, `event_schema`, or `registry` fields on `POST /v1/analyzer/jobs` are fetched atomically from Grimsel `GET /v1/verification/bundle` (verifying `model_hash`, `schema_version`, `documents`, `document_spans`, and Global Registry consistency, falling back to legacy endpoints or the embedded Grimsel schema snapshot when unavailable). Omitted `schema` / `event_schema` on `POST /v1/analyzer/explain` also resolve from `--grimsel-url` (falling back to the embedded snapshot), while `policy` is required. Three built-in 4D white-box set-inclusion perimeter presets are available out of the box:
 
 - `grimsel-standard` — balanced baseline covering delegation bounds, host and in-workspace credential paths (`*/.ssh/*`, `*/.aws/*`), positive `containsAll` egress clearance, destructive sink integrity, transition provenance/authority (including `from_integ_classes` / `removed_integ_classes`), and fail-closed context completeness.
 - `grimsel-secret-exfil-strict` — strict zero-secret-egress and taint declassification perimeter.
