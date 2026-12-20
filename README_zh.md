@@ -1,10 +1,11 @@
 # Grimsel Analyzer
 
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
 [![Rust: 1.90+](https://img.shields.io/badge/Rust-1.90%2B-orange.svg)](Cargo.toml)
 [![Dogwood: 1.2.0](https://img.shields.io/badge/Dogwood-1.2.0-2ea44f.svg)](https://github.com/dogwood-policy/dogwood)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [项目官网 (grimselstack.com)](https://grimselstack.com)
 
 **Grimsel Analyzer** 是面向 [Dogwood](https://github.com/dogwood-policy/dogwood) 时序访问控制策略与 [Grimsel](https://github.com/liusmycroft/grimsel) 授权配置的部署前静态分析与形式化验证工具。
 
@@ -12,6 +13,8 @@
 
 - **`grimsel-analyzer`** — 命令行分析工具，用于计算有效访问暴露面、排查策略缺陷、验证四维安全边界以及在 CI 流水线中拦截高风险策略变更。
 - **`grimsel-analyzer-service`** — 异步 HTTP/SSE 分析服务，提供受控并发求解、持久化问题跟踪以及内置的 Grimsel 安全边界预设。
+
+项目概览与架构介绍见 [Grimsel 官网（grimselstack.com）](https://grimselstack.com)。
 
 ## 架构与工作原理
 
@@ -143,6 +146,6 @@ cargo test --workspace
 
 ## 生态项目、上游致谢与许可证
 
-- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimsel.dev](https://grimsel.dev)
+- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimselstack.com](https://grimselstack.com)
 - **上游技术致谢**：基于官方 [Dogwood](https://github.com/dogwood-policy/dogwood) 时序策略语言（`=1.2.0`）、[Cedar](https://github.com/cedar-policy/cedar)（`cedar-policy` 与 `cedar-policy-symcc`）以及 [cvc5](https://cvc5.github.io/) 构建。
 - **许可证**：采用 [Apache-2.0](LICENSE) 开源许可。

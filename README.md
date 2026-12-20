@@ -1,10 +1,11 @@
 # Grimsel Analyzer
 
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
 [![Rust: 1.90+](https://img.shields.io/badge/Rust-1.90%2B-orange.svg)](Cargo.toml)
 [![Dogwood: 1.2.0](https://img.shields.io/badge/Dogwood-1.2.0-2ea44f.svg)](https://github.com/dogwood-policy/dogwood)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-English | [简体中文](README_zh.md)
+English | [简体中文](README_zh.md) | [Website (grimselstack.com)](https://grimselstack.com)
 
 **Grimsel Analyzer** is a pre-deployment static analysis and formal verification tool for [Dogwood](https://github.com/dogwood-policy/dogwood) temporal access-control policies and [Grimsel](https://github.com/liusmycroft/grimsel) authorization configurations.
 
@@ -12,6 +13,8 @@ It ships two binaries:
 
 - **`grimsel-analyzer`** — command-line analyzer for access summaries, static defect checks, data perimeter verification, and CI policy-diff gates.
 - **`grimsel-analyzer-service`** — asynchronous HTTP/SSE analysis service with bounded solver concurrency, persistent findings tracking, and built-in Grimsel presets.
+
+Explore the architecture, guides, and live overview at [grimselstack.com](https://grimselstack.com).
 
 ## Architecture & How It Works
 
@@ -143,6 +146,6 @@ cargo test --workspace
 
 ## Ecosystem, Attribution & License
 
-- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimsel.dev](https://grimsel.dev)
+- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) · [grimselstack.com](https://grimselstack.com)
 - **Upstream Technologies**: builds on the official [Dogwood](https://github.com/dogwood-policy/dogwood) policy language (`=1.2.0`), [Cedar](https://github.com/cedar-policy/cedar) (`cedar-policy` and `cedar-policy-symcc`), and [cvc5](https://cvc5.github.io/).
 - **License**: Licensed under [Apache-2.0](LICENSE).
