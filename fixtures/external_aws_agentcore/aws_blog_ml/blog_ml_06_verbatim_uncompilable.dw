@@ -1,0 +1,14 @@
+permit (
+    principal,
+    action == AgentCore::Action::"execute_sell",
+    resource
+)
+unless {
+    context.input.profit < 0 && temporal {
+        formerly within 24h (
+            AgentCore::Action::"execute_buy"{
+                stock_symbol: context.input.stock_symbol, eventResource: resource}
+        )
+    }
+}
+};

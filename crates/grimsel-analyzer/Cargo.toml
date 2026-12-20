@@ -1,0 +1,31 @@
+[package]
+name = "grimsel-analyzer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Temporal stratified abstraction, agentic data perimeter verification, and static defect analyzer for Dogwood policies."
+
+[lib]
+name = "grimsel_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grimsel-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+grimsel-symcc = { path = "../grimsel-symcc" }
+dogwood-language.workspace = true
+dogwood-ops.workspace = true
+cedar-policy.workspace = true
+cedar-policy-core.workspace = true
+cedar-policy-symcc.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true

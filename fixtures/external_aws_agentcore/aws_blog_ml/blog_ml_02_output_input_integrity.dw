@@ -1,0 +1,13 @@
+permit (
+    principal,
+    action == AgentCore::Action::"execute_trade",
+    resource
+)
+when temporal {
+    formerly within 24h (
+        AgentCore::Action::"get_client_profile"::response{
+            input.profile_id: context.input.profile_id,
+            eventResource: resource
+        }
+    )
+};

@@ -1,0 +1,33 @@
+// Base permits verbatim from bankingassistant/setup.py BASE_PERMITS:
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___approve_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___reject_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+
+// mutual_exclusion_approve
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___reject_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___approve_transfer"::request{ eventResource: resource }
+};
+
+// mutual_exclusion_reject
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___approve_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___reject_transfer"::request{ eventResource: resource }
+};

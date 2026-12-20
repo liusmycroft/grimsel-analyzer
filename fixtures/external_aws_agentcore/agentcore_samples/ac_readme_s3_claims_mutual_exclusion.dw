@@ -1,0 +1,35 @@
+// Base permits so the mutual-exclusion forbids are active:
+permit (
+    principal,
+    action == AgentCore::Action::"ClaimsTarget___approve_claim",
+    resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+permit (
+    principal,
+    action == AgentCore::Action::"ClaimsTarget___deny_claim",
+    resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+
+forbid (
+    principal,
+    action == AgentCore::Action::"ClaimsTarget___deny_claim",
+    resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+    formerly within 5m AgentCore::Action::"ClaimsTarget___approve_claim"::request{
+        eventResource:   resource,
+        input.claimId:   context.input.claimId
+    }
+};
+
+forbid (
+    principal,
+    action == AgentCore::Action::"ClaimsTarget___approve_claim",
+    resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+    formerly within 5m AgentCore::Action::"ClaimsTarget___deny_claim"::request{
+        eventResource:   resource,
+        input.claimId:   context.input.claimId
+    }
+};

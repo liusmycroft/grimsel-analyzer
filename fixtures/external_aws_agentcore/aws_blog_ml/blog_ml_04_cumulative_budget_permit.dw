@@ -1,0 +1,10 @@
+permit (
+    principal,
+    action == AgentCore::Action::"execute_trade",
+    resource
+)
+when temporal {
+    exists (total: Long). ((sum amount for (amount: Long), (t: Timepoint). where (formerly within 24h (
+        AgentCore::Action::"get_market_price"::request{input.cost: amount, eventResource: resource} && tp(t)))) == total && total < 60000
+    )
+};

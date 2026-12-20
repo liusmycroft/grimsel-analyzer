@@ -1,0 +1,89 @@
+// Complete Banking Assistant Step 5 policy set (setup.py BASE_PERMITS + DEPLOYMENT.md Policies 1-5)
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___get_account_balance", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___get_transaction_history", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___freeze_account", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___unfreeze_account", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___approve_transfer", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+permit(principal, action == AgentCore::Action::"banking-assistant-tools___reject_transfer", resource == AgentCore::Gateway::"<GATEWAY_ARN>");
+
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 2m
+    AgentCore::Action::"banking-assistant-tools___get_account_balance"::response{
+      eventResource: resource,
+      input.account_id: context.input.to_account
+    }
+}
+when { context.input.amount > 0 && context.input.amount <= 10000 };
+
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 2m
+    AgentCore::Action::"banking-assistant-tools___get_account_balance"::response{
+      eventResource: resource,
+      input.account_id: context.input.to_account
+    }
+  && !AgentCore::Action::"banking-assistant-tools___transfer_funds"::response{ eventResource: resource }
+     since within 30m
+     AgentCore::Action::"banking-assistant-tools___approve_transfer"::response{ eventResource: resource }
+}
+when { context.input.amount > 10000 };
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  exists (total: Long).
+  (sum amt for (amt: Long), (t: Timepoint).
+    where (formerly within 24h (
+      AgentCore::Action::"banking-assistant-tools___transfer_funds"::request{
+        eventResource: resource,
+        input.amount: amt
+      } && tp(t)
+    ))
+  ) == total && total >= 60000
+};
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  count for (t: Timepoint).
+    where (formerly within 5m (
+      AgentCore::Action::"banking-assistant-tools___transfer_funds"::request{
+        eventResource: resource
+      } && tp(t)
+    )) > 5
+};
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___reject_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___approve_transfer"::request{ eventResource: resource }
+};
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___approve_transfer",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___reject_transfer"::request{ eventResource: resource }
+};

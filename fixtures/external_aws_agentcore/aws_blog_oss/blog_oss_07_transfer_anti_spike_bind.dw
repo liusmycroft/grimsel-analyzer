@@ -1,0 +1,8 @@
+permit ( principal, action == AgentCore::Action::"Transfer", resource );
+
+forbid ( principal, action == AgentCore::Action::"Transfer", resource )
+when temporal {
+    bind(prior,
+        sum_within(a, 1h, AgentCore::Action::"Transfer"::response{ input.amount: a }),
+        context.input.amount > prior)
+};

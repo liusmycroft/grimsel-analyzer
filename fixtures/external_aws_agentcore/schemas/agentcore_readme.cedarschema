@@ -1,0 +1,43 @@
+// Derived from awslabs/amazon-bedrock-agentcore-samples (commit f7a8ec5a):
+// 01-features/07-centralize-and-govern-your-ai-infrastructure/02-policy/03-temporal-policies/README.md
+
+namespace AgentCore {
+  entity OAuthUser;
+  entity Gateway;
+
+  action "BankingTarget___get_account_balance" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { accountId: String },
+      output?: { accountId: String, balance: Long }
+    }
+  };
+
+  action "BankingTarget___transfer_funds" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { fromAccount: String, toAccount: String, amount: Long },
+      output?: { transactionId: String, status: String }
+    }
+  };
+
+  action "ClaimsTarget___approve_claim" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { claimId: String, amount: Long },
+      output?: { claimId: String, status: String }
+    }
+  };
+
+  action "ClaimsTarget___deny_claim" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { claimId: String, reason: String },
+      output?: { claimId: String, status: String }
+    }
+  };
+}

@@ -1,0 +1,34 @@
+// Derived from AWS Open Source Blog:
+// https://aws.amazon.com/blogs/opensource/introducing-dogwood-runtime-verification-for-ai-agents/
+
+namespace AgentCore {
+  entity OAuthUser;
+  entity Gateway;
+
+  action "ApproveSale" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { stock: String, shares: Long },
+      output?: { approved: Bool }
+    }
+  };
+
+  action "SellShares" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { stock: String, shares: Long },
+      output?: { settled: Bool }
+    }
+  };
+
+  action "Transfer" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { user: String, amount: Long },
+      output?: { settled: Bool }
+    }
+  };
+}

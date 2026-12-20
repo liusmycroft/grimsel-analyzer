@@ -1,0 +1,14 @@
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___execute_trade",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 24h
+    AgentCore::Action::"banking-assistant-tools___get_client_profile"::response{
+      eventResource: resource
+    }
+  && formerly within 30s
+    AgentCore::Action::"banking-assistant-tools___get_market_price"::response{ eventResource: resource }
+}
+when { context.input.cost <= 25000 };

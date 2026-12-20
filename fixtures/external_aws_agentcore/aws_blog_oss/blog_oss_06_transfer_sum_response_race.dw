@@ -1,0 +1,6 @@
+permit ( principal, action == AgentCore::Action::"Transfer", resource );
+
+forbid ( principal, action == AgentCore::Action::"Transfer", resource )
+when temporal {
+    sum_within(a, 1h, AgentCore::Action::"Transfer"::response{ input.amount: a }) > 5000
+};

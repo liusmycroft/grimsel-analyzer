@@ -1,0 +1,11 @@
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___rebalance_portfolio",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___load_portfolio"::response{ eventResource: resource }
+  && formerly within 15m
+    AgentCore::Action::"banking-assistant-tools___interact_advisor"::response{ eventResource: resource }
+};

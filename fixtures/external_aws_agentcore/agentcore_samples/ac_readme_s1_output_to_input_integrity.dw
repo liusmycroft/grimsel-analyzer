@@ -1,0 +1,11 @@
+permit (
+    principal,
+    action == AgentCore::Action::"BankingTarget___transfer_funds",
+    resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+    formerly within 1h AgentCore::Action::"BankingTarget___get_account_balance"::response{
+        eventResource:    resource,
+        output.accountId: context.input.toAccount
+    }
+};

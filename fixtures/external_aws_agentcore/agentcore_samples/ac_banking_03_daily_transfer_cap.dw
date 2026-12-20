@@ -1,0 +1,24 @@
+// Base permit (from bankingassistant/DEPLOYMENT.md Policy 1 context) so the forbid guard is active:
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when { context.input.amount > 0 };
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  exists (total: Long).
+  (sum amt for (amt: Long), (t: Timepoint).
+    where (formerly within 24h (
+      AgentCore::Action::"banking-assistant-tools___transfer_funds"::request{
+        eventResource: resource,
+        input.amount: amt
+      } && tp(t)
+    ))
+  ) == total && total >= 60000
+};

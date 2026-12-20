@@ -1,0 +1,15 @@
+permit (
+    principal,
+    action == AgentCore::Action::"execute_trade",
+    resource
+)
+when {
+    context.input.cost < 25000 || temporal {
+        !(
+            AgentCore::Action::"execute_trade"::response{eventResource: resource}
+        )
+        since within 24h (
+            AgentCore::Action::"approve_trade"::response{ input.status: "approved", eventResource: resource}
+        )
+    }
+};

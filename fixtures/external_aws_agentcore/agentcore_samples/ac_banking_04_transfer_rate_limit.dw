@@ -1,0 +1,20 @@
+// Base permit so the rate-limit forbid guard is active in standalone analysis:
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  count for (t: Timepoint).
+    where (formerly within 5m (
+      AgentCore::Action::"banking-assistant-tools___transfer_funds"::request{
+        eventResource: resource
+      } && tp(t)
+    )) > 5
+};

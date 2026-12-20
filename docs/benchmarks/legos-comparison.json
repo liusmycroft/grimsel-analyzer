@@ -1,0 +1,2249 @@
+{
+  "metadata": {
+    "git_commit": "d4c749b05b6af49418176c84237525999da3f2ba",
+    "git_dirty": false,
+    "timestamp_utc": "2026-12-18T09:28:17Z",
+    "rustc_version": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "cvc5_version": "cvc5 1.4.2 [git 282d5e0 on branch HEAD]",
+    "grimsel_profile": "release",
+    "ibsc_upstream_repo": "https://github.com/agithubuserseva/IBSC",
+    "ibsc_commit": "9107cb07c017aa45a0f795262c1b1f35cc5a7fac",
+    "ibsc_local_patches": "none (unmodified upstream checkout)",
+    "python_version": "3.11.0rc1",
+    "z3_version": "5.5.0",
+    "pysmt_version": "0.10.0",
+    "timeout_ms": 60000,
+    "internal_solver_timeouts_ms": {
+      "grimsel_cvc5_tlimit_per_ms": 60000,
+      "grimsel_tokio_wall_timeout_ms": 60000,
+      "legos_z3_timeout_ms": 60000,
+      "legos_subprocess_wall_timeout_ms": 60000
+    },
+    "sampling": {
+      "warmup_runs": 1,
+      "measured_runs": 5
+    },
+    "host_info": {
+      "os": "linux",
+      "arch": "x86_64",
+      "kernel": "Linux 6.8.0-64-generic",
+      "cpu_cores": 16,
+      "cpu_model": "12th Gen Intel(R) Core(TM) i5-12600KF",
+      "memory_total_mib": 31906
+    }
+  },
+  "comparison_methodology": {
+    "common_fragment_clock_semantics": "Both tools evaluate finite traces ending at a unique terminal decision event under strictly increasing integer timestamps (Dogwood ClockDiscipline::StrictTicks with zero hidden partition pins <=> LEGOS/IBSC strict-tick pairwise distinct-timestamp and strictly-preceding-history axioms). Under StrictTicks, event order j < k coincides with timestamp order t_j < t_k, giving a lossless symbol-for-symbol bijection across windows, nested formerly chains, since revocation, cross-event bindings, and small-k counts.",
+    "bound_and_volume_definition_contrast": {
+      "legos_ibsc": "LEGOS/IBSC (Feng et al., CAV 2023) performs iterative domain / event-volume expansion (vol_bound = 10000, action_iteration_bound = 1000, minimized = True, final_min_solution = True). Its `reached_bound_or_volume` measures the Skolemized event-instance domain size / trace volume b at termination: an UNSAT result on the relaxed check without temporary-action closure certifies unbounded UNSAT over arbitrary trace volumes, whereas hitting vol_bound yields `bounded_unsat`.",
+      "grimsel_analyzer": "Grimsel Analyzer combines temporal stratified abstraction with a four-tier decidability classifier (Tier-0 zero-history, Tier-1 abstract over-approximation, Tier-2 unbounded exact decision procedures FlatMultiplicity / BapaDistinct / SmallTraceMem0 / PropositionalClockMonitor / HorizonDensityBounded, and Tier-3 bounded history-length K fallback with K=8 default) plus mandatory native Dogwood Authorizer replay (`VerifiedReplay`) for all SAT witnesses. Its history bound K counts discrete historical event steps before the terminal decision event, not LEGOS object-domain volume b."
+    },
+    "timing_protocol": "Both tools are evaluated sequentially without mutual CPU contention using 1 warmup + 5 independent measured runs per problem under a unified 60_000 ms wall-clock budget. Grimsel times in-process Release compilation + check_implies (including cvc5 subprocess solving and native Dogwood replay). LEGOS/IBSC runs each sample in a fresh isolated Python subprocess to eliminate global-state leakage and records both solver-internal timing (problem construction + check_property_refining with pre-imported PySMT/Z3, matching upstream IBSC benchmarks) and full subprocess wall-clock time (`process_wall_median_ms`)."
+  },
+  "summary": {
+    "total_problems": 20,
+    "positive_unbounded_unsat_problems": 10,
+    "negative_sat_problems": 10,
+    "grimsel": {
+      "unbounded_proved_count": 8,
+      "bounded_inconclusive_count": 2,
+      "sat_verified_replay_count": 10,
+      "timeout_problem_count": 0,
+      "total_timeout_samples": 0,
+      "counterexample_events_median": 3.0,
+      "counterexample_events_max": 16,
+      "total_wall_median_ms": 1115.041,
+      "total_wall_iqr_ms": 9.863,
+      "total_wall_samples_ms": [
+        1105.013,
+        1115.041,
+        1106.494,
+        1118.866,
+        1116.357
+      ],
+      "per_problem_median_ms_median": 32.392,
+      "soundness_mismatches": 0
+    },
+    "legos_ibsc": {
+      "unbounded_unsat_count": 10,
+      "bounded_unsat_count": 0,
+      "sat_count": 10,
+      "timeout_problem_count": 0,
+      "total_timeout_samples": 0,
+      "error_count": 0,
+      "counterexample_events_median": 3.0,
+      "counterexample_events_max": 4,
+      "total_wall_median_ms": 537.535,
+      "total_wall_iqr_ms": 2.239,
+      "total_wall_samples_ms": [
+        539.045,
+        539.977,
+        534.199,
+        537.535,
+        536.806
+      ],
+      "process_wall_total_median_ms": 1829.846,
+      "process_wall_total_iqr_ms": 21.205,
+      "per_problem_median_ms_median": 26.11,
+      "soundness_mismatches": 0
+    },
+    "bidirectional_equivalence_verification": {
+      "grimsel_sat_verified_by_independent_fol_evaluator": 10,
+      "legos_sat_verified_by_independent_fol_evaluator": 10,
+      "legos_sat_cross_replayed_in_native_dogwood": 10,
+      "expected_sat_count": 10,
+      "all_counterexamples_bidirectionally_verified": true
+    },
+    "by_category": {
+      "C1": {
+        "category_name": "Window Inclusion & Temporal Implication",
+        "total": 4,
+        "grimsel_unbounded_proved": 2,
+        "grimsel_bounded_inconclusive": 0,
+        "grimsel_sat_verified_replay": 2,
+        "grimsel_total_median_ms": 97.366,
+        "legos_unbounded_unsat": 2,
+        "legos_bounded_unsat": 0,
+        "legos_sat": 2,
+        "legos_total_median_ms": 96.536
+      },
+      "C2": {
+        "category_name": "Approval Chains & Causal Ordering",
+        "total": 4,
+        "grimsel_unbounded_proved": 2,
+        "grimsel_bounded_inconclusive": 0,
+        "grimsel_sat_verified_replay": 2,
+        "grimsel_total_median_ms": 151.097,
+        "legos_unbounded_unsat": 2,
+        "legos_bounded_unsat": 0,
+        "legos_sat": 2,
+        "legos_total_median_ms": 109.758
+      },
+      "C3": {
+        "category_name": "since Revocation & Session Validity",
+        "total": 4,
+        "grimsel_unbounded_proved": 2,
+        "grimsel_bounded_inconclusive": 0,
+        "grimsel_sat_verified_replay": 2,
+        "grimsel_total_median_ms": 113.619,
+        "legos_unbounded_unsat": 2,
+        "legos_bounded_unsat": 0,
+        "legos_sat": 2,
+        "legos_total_median_ms": 110.195
+      },
+      "C4": {
+        "category_name": "Cross-Event Data Field Binding",
+        "total": 4,
+        "grimsel_unbounded_proved": 0,
+        "grimsel_bounded_inconclusive": 2,
+        "grimsel_sat_verified_replay": 2,
+        "grimsel_total_median_ms": 618.173,
+        "legos_unbounded_unsat": 2,
+        "legos_bounded_unsat": 0,
+        "legos_sat": 2,
+        "legos_total_median_ms": 106.158
+      },
+      "C5": {
+        "category_name": "Small-Scale Event Counting & Mutual Exclusion",
+        "total": 4,
+        "grimsel_unbounded_proved": 2,
+        "grimsel_bounded_inconclusive": 0,
+        "grimsel_sat_verified_replay": 2,
+        "grimsel_total_median_ms": 132.593,
+        "legos_unbounded_unsat": 2,
+        "legos_bounded_unsat": 0,
+        "legos_sat": 2,
+        "legos_total_median_ms": 114.362
+      }
+    }
+  },
+  "problems": [
+    {
+      "id": "c1_01_window_10s_implies_30s",
+      "category_id": "C1",
+      "category_name": "Window Inclusion & Temporal Implication",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "Login within 10s implies Login within 30s for same user_id",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 10s Login::notice{ input.user_id: context.input.user_id }",
+        "dogwood_q": "formerly within 30s Login::notice{ input.user_id: context.input.user_id }",
+        "legos_p": "exists l:Login. l.user_id = d.user_id & d.time - 10 <= l.time < d.time",
+        "legos_q": "exists l:Login. l.user_id = d.user_id & d.time - 30 <= l.time < d.time",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Login::notice(input.user_id) <-> Login(user_id, time)",
+          "formerly within W E <-> exist(E, e >= d.time - W & e < d)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier1-abstract-over",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "exists-count-finite",
+            "bucket_count": 3,
+            "feature_count": 4,
+            "full_slots_j": 48
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier1-abstract-over",
+        "bound_certificate": {
+          "kind": "exists-count-finite",
+          "bucket_count": 3,
+          "feature_count": 4,
+          "full_slots_j": 48
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 16.17,
+        "iqr_ms": 1.657,
+        "min_ms": 14.274,
+        "max_ms": 19.718,
+        "mean_ms": 16.516,
+        "samples_ms": [
+          14.274,
+          19.718,
+          15.381,
+          16.17,
+          17.038
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 2,
+        "domain_size": 2,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 21.519,
+        "iqr_ms": 0.101,
+        "min_ms": 21.02,
+        "max_ms": 21.859,
+        "mean_ms": 21.469,
+        "samples_ms": [
+          21.859,
+          21.524,
+          21.519,
+          21.423,
+          21.02
+        ],
+        "process_wall_median_ms": 85.818,
+        "process_wall_samples_ms": [
+          86.341,
+          85.818,
+          86.115,
+          84.56,
+          84.386
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c1_02_multi_window_conj_monotonicity",
+      "category_id": "C1",
+      "category_name": "Window Inclusion & Temporal Implication",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "(Login within 10s && Mfa within 20s) implies (Login within 30s && Mfa within 60s)",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 10s Login{user_id} && formerly within 20s Mfa{user_id}",
+        "dogwood_q": "formerly within 30s Login{user_id} && formerly within 60s Mfa{user_id}",
+        "legos_p": "(exists l:Login in [d-10,d)) & (exists m:Mfa in [d-20,d))",
+        "legos_q": "(exists l:Login in [d-30,d)) & (exists m:Mfa in [d-60,d))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Login::notice(input.user_id) <-> Login(user_id, time)",
+          "App::Action::Mfa::notice(input.user_id) <-> Mfa(user_id, time)",
+          "Conjunction && <-> AND(...); monotone window bounds 10<=30, 20<=60"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier1-abstract-over",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "integer-cone",
+            "dimension_d": 16,
+            "delta_cert": 1,
+            "full_slots_j": 192
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier1-abstract-over",
+        "bound_certificate": {
+          "kind": "integer-cone",
+          "dimension_d": 16,
+          "delta_cert": 1,
+          "full_slots_j": 192
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 21.944,
+        "iqr_ms": 1.083,
+        "min_ms": 19.327,
+        "max_ms": 22.705,
+        "mean_ms": 21.517,
+        "samples_ms": [
+          21.944,
+          22.705,
+          21.263,
+          19.327,
+          22.346
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 22.797,
+        "iqr_ms": 0.589,
+        "min_ms": 22.067,
+        "max_ms": 27.826,
+        "mean_ms": 23.693,
+        "samples_ms": [
+          27.826,
+          23.182,
+          22.067,
+          22.593,
+          22.797
+        ],
+        "process_wall_median_ms": 86.989,
+        "process_wall_samples_ms": [
+          90.537,
+          91.019,
+          85.286,
+          86.539,
+          86.989
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c1_03_window_30s_not_implies_10s",
+      "category_id": "C1",
+      "category_name": "Window Inclusion & Temporal Implication",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "Login within 30s does NOT imply Login within 10s (stale login gap 11..30s)",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 30s Login::notice{ input.user_id: context.input.user_id }",
+        "dogwood_q": "formerly within 10s Login::notice{ input.user_id: context.input.user_id }",
+        "legos_p": "exists l:Login. l.user_id = d.user_id & d.time - 30 <= l.time < d.time",
+        "legos_q": "exists l:Login. l.user_id = d.user_id & d.time - 10 <= l.time < d.time",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Login::notice(input.user_id) <-> Login(user_id, time)",
+          "Reverse window inclusion: SAT witness places Login in [d-30, d-11]"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": 2,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 26.736,
+        "iqr_ms": 3.296,
+        "min_ms": 23.422,
+        "max_ms": 26.908,
+        "mean_ms": 25.512,
+        "samples_ms": [
+          23.598,
+          26.736,
+          23.422,
+          26.908,
+          26.894
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 2,
+        "domain_size": null,
+        "model_event_count": 2,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 26.126,
+        "iqr_ms": 0.398,
+        "min_ms": 25.418,
+        "max_ms": 26.504,
+        "mean_ms": 26.084,
+        "samples_ms": [
+          25.988,
+          26.504,
+          26.126,
+          25.418,
+          26.386
+        ],
+        "process_wall_median_ms": 90.745,
+        "process_wall_samples_ms": [
+          90.45,
+          92.767,
+          90.812,
+          88.031,
+          90.745
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c1_03_window_30s_not_implies_10s",
+          "event_count": 2,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c1_04_window_gap_disjunction",
+      "category_id": "C1",
+      "category_name": "Window Inclusion & Temporal Implication",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "Login within 60s does NOT imply (Login within 20s || Mfa within 20s)",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 60s Login{user_id}",
+        "dogwood_q": "formerly within 20s Login{user_id} || formerly within 20s Mfa{user_id}",
+        "legos_p": "exists l:Login in [d-60,d)",
+        "legos_q": "(exists l:Login in [d-20,d)) | (exists m:Mfa in [d-20,d))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Login::notice(input.user_id) <-> Login(user_id, time)",
+          "App::Action::Mfa::notice(input.user_id) <-> Mfa(user_id, time)",
+          "Disjunction || <-> OR(...); SAT witness places Login in [d-60, d-21] with no Mfa"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": 2,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 32.516,
+        "iqr_ms": 1.436,
+        "min_ms": 31.295,
+        "max_ms": 35.345,
+        "mean_ms": 32.789,
+        "samples_ms": [
+          31.677,
+          32.516,
+          35.345,
+          33.113,
+          31.295
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 2,
+        "domain_size": null,
+        "model_event_count": 2,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 26.094,
+        "iqr_ms": 0.348,
+        "min_ms": 26.017,
+        "max_ms": 26.547,
+        "mean_ms": 26.218,
+        "samples_ms": [
+          26.547,
+          26.094,
+          26.017,
+          26.042,
+          26.39
+        ],
+        "process_wall_median_ms": 88.934,
+        "process_wall_samples_ms": [
+          95.668,
+          88.934,
+          88.003,
+          88.035,
+          93.743
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c1_04_window_gap_disjunction",
+          "event_count": 2,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c2_01_single_approval_chain_implies_auth",
+      "category_id": "C2",
+      "category_name": "Approval Chains & Causal Ordering",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Transfer",
+      "description": "Auth -> Approve (60s -> 30s) implies Auth within 90s && Approve within 30s",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 30s (Approve{user_id} && formerly within 60s Auth{user_id})",
+        "dogwood_q": "formerly within 90s Auth{user_id} && formerly within 30s Approve{user_id}",
+        "legos_p": "exists ap:Approve in [d-30,d). exists au:Auth in [ap-60,ap)",
+        "legos_q": "(exists au:Auth in [d-90,d)) & (exists ap:Approve in [d-30,d))",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.user_id) <-> Transfer(user_id, time)",
+          "App::Action::Auth::notice(input.user_id) <-> Auth(user_id, time)",
+          "App::Action::Approve::notice(input.user_id) <-> Approve(user_id, time)",
+          "Nested formerly within W2 (B && formerly within W1 A) <-> exist(B, in [d-W2,d) & exist(A, in [b-W1,b)))"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier2-exact-decidable",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "small-trace-mem0",
+            "expanded_occurrences_m": 2,
+            "switch_offset_s": 0,
+            "complete_k": 2
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier2-exact-decidable",
+        "bound_certificate": {
+          "kind": "small-trace-mem0",
+          "expanded_occurrences_m": 2,
+          "switch_offset_s": 0,
+          "complete_k": 2
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 2, switch_offset_s: 0, complete_k: 2 }",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 26.841,
+        "iqr_ms": 2.046,
+        "min_ms": 26.335,
+        "max_ms": 29.833,
+        "mean_ms": 27.59,
+        "samples_ms": [
+          26.841,
+          28.493,
+          26.448,
+          26.335,
+          29.833
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 23.277,
+        "iqr_ms": 0.671,
+        "min_ms": 22.848,
+        "max_ms": 24.557,
+        "mean_ms": 23.488,
+        "samples_ms": [
+          23.277,
+          23.714,
+          24.557,
+          22.848,
+          23.043
+        ],
+        "process_wall_median_ms": 90.111,
+        "process_wall_samples_ms": [
+          86.694,
+          93.242,
+          90.111,
+          86.391,
+          96.883
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c2_02_two_step_approval_chain_monotonicity",
+      "category_id": "C2",
+      "category_name": "Approval Chains & Causal Ordering",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Transfer",
+      "description": "Two-step Auth -> Review -> Approve (30s/30s/30s) implies Review(60s)<-Auth(60s) && Auth(90s)",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 30s (Approve && formerly within 30s (Review && formerly within 30s Auth))",
+        "dogwood_q": "formerly within 60s (Review && formerly within 60s Auth) && formerly within 90s Auth",
+        "legos_p": "exists ap in [d-30,d). exists rv in [ap-30,ap). exists au in [rv-30,rv)",
+        "legos_q": "(exists rv in [d-60,d). exists au in [rv-60,rv)) & (exists au in [d-90,d))",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.user_id) <-> Transfer(user_id, time)",
+          "App::Action::{Auth,Review,Approve}::notice(input.user_id) <-> {Auth,Review,Approve}(user_id, time)",
+          "3-level nested formerly <-> 3-level nested exist with strict timestamps au < rv < ap < d"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier2-exact-decidable",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "clock-monitor-dta",
+            "num_clocks": 6,
+            "state_bits": 40,
+            "max_window_secs": 90,
+            "has_recency_counters": false,
+            "has_lru_registers": false
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier2-exact-decidable",
+        "bound_certificate": {
+          "kind": "clock-monitor-dta",
+          "num_clocks": 6,
+          "state_bits": 40,
+          "max_window_secs": 90,
+          "has_recency_counters": false,
+          "has_lru_registers": false
+        },
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 46.185,
+        "iqr_ms": 1.929,
+        "min_ms": 45.048,
+        "max_ms": 48.693,
+        "mean_ms": 46.791,
+        "samples_ms": [
+          48.693,
+          45.048,
+          47.98,
+          46.185,
+          46.051
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 4,
+        "domain_size": 4,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 24.056,
+        "iqr_ms": 0.278,
+        "min_ms": 23.3,
+        "max_ms": 24.547,
+        "mean_ms": 23.965,
+        "samples_ms": [
+          23.821,
+          23.3,
+          24.099,
+          24.056,
+          24.547
+        ],
+        "process_wall_median_ms": 88.307,
+        "process_wall_samples_ms": [
+          87.816,
+          87.713,
+          88.935,
+          88.307,
+          90.41
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c2_03_unordered_approve_before_auth_bug",
+      "category_id": "C2",
+      "category_name": "Approval Chains & Causal Ordering",
+      "expected_verdict": "sat",
+      "decision_action": "Transfer",
+      "description": "Unordered (Approve && Auth within 60s) violates causal order Auth before Approve",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 60s Approve{user_id} && formerly within 60s Auth{user_id}",
+        "dogwood_q": "formerly within 60s (Approve{user_id} && formerly within 60s Auth{user_id})",
+        "legos_p": "(exists ap in [d-60,d)) & (exists au in [d-60,d))",
+        "legos_q": "exists ap in [d-60,d). exists au in [ap-60,ap)",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.user_id) <-> Transfer(user_id, time)",
+          "App::Action::{Auth,Approve}::notice(input.user_id) <-> {Auth,Approve}(user_id, time)",
+          "SAT witness places Approve strictly before Auth (ap < au < d)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": 3,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 33.222,
+        "iqr_ms": 0.568,
+        "min_ms": 31.947,
+        "max_ms": 37.701,
+        "mean_ms": 33.871,
+        "samples_ms": [
+          37.701,
+          33.222,
+          32.959,
+          31.947,
+          33.527
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 2,
+        "model_event_count": 3,
+        "max_round": 2,
+        "cegar_rule_additions": 2,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 32.931,
+        "iqr_ms": 0.71,
+        "min_ms": 31.968,
+        "max_ms": 33.094,
+        "mean_ms": 32.65,
+        "samples_ms": [
+          33.094,
+          32.984,
+          32.931,
+          31.968,
+          32.274
+        ],
+        "process_wall_median_ms": 96.638,
+        "process_wall_samples_ms": [
+          97.9,
+          98.255,
+          96.24,
+          96.638,
+          94.687
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c2_03_unordered_approve_before_auth_bug",
+          "event_count": 3,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c2_04_two_step_chain_window_overflow",
+      "category_id": "C2",
+      "category_name": "Approval Chains & Causal Ordering",
+      "expected_verdict": "sat",
+      "decision_action": "Transfer",
+      "description": "Two-step Auth -> Review -> Approve (60s/60s/30s = 150s reach) violates Auth within 100s",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 30s (Approve && formerly within 60s (Review && formerly within 60s Auth))",
+        "dogwood_q": "formerly within 100s Auth{user_id}",
+        "legos_p": "exists ap in [d-30,d). exists rv in [ap-60,ap). exists au in [rv-60,rv)",
+        "legos_q": "exists au in [d-100,d)",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.user_id) <-> Transfer(user_id, time)",
+          "App::Action::{Auth,Review,Approve}::notice(input.user_id) <-> {Auth,Review,Approve}(user_id, time)",
+          "SAT witness chains gaps summing > 100s and <= 150s"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 3, switch_offset_s: 0, complete_k: 3 }",
+        "replayed_event_count": 4,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 44.849,
+        "iqr_ms": 1.336,
+        "min_ms": 41.79,
+        "max_ms": 47.225,
+        "mean_ms": 44.666,
+        "samples_ms": [
+          41.79,
+          44.066,
+          47.225,
+          45.402,
+          44.849
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 4,
+        "domain_size": 3,
+        "model_event_count": 4,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 29.494,
+        "iqr_ms": 0.387,
+        "min_ms": 29.405,
+        "max_ms": 30.115,
+        "mean_ms": 29.643,
+        "samples_ms": [
+          30.115,
+          29.795,
+          29.408,
+          29.405,
+          29.494
+        ],
+        "process_wall_median_ms": 92.494,
+        "process_wall_samples_ms": [
+          96.301,
+          94.75,
+          91.613,
+          91.909,
+          92.494
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c2_04_two_step_chain_window_overflow",
+          "event_count": 4,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c3_01_since_session_window_monotonicity",
+      "category_id": "C3",
+      "category_name": "since Revocation & Session Validity",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "(!Revoke since within 60s Login) implies (!Revoke since within 180s Login)",
+      "translation_correspondence": {
+        "dogwood_p": "(!Revoke{user_id}) since within 60s Login{user_id}",
+        "dogwood_q": "(!Revoke{user_id}) since within 180s Login{user_id}",
+        "legos_p": "exists l:Login in [d-60,d). !exists r:Revoke in (l,d)",
+        "legos_q": "exists l:Login in [d-180,d). !exists r:Revoke in (l,d)",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Login,Revoke}::notice(input.user_id) <-> {Login,Revoke}(user_id, time)",
+          "(!B) since within W A <-> exist(A, in [d-W,d) & NOT(exist(B, a < b < d))) under StrictTicks"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier1-abstract-over",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "small-trace-mem0",
+            "expanded_occurrences_m": 2,
+            "switch_offset_s": 0,
+            "complete_k": 2
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier1-abstract-over",
+        "bound_certificate": {
+          "kind": "small-trace-mem0",
+          "expanded_occurrences_m": 2,
+          "switch_offset_s": 0,
+          "complete_k": 2
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 2, switch_offset_s: 0, complete_k: 2 }",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 19.438,
+        "iqr_ms": 2.643,
+        "min_ms": 16.41,
+        "max_ms": 20.786,
+        "mean_ms": 18.913,
+        "samples_ms": [
+          20.786,
+          20.288,
+          16.41,
+          19.438,
+          17.645
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 3,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 2,
+        "vol_bound_configured": 10000,
+        "median_ms": 22.466,
+        "iqr_ms": 0.683,
+        "min_ms": 22.011,
+        "max_ms": 23.549,
+        "mean_ms": 22.593,
+        "samples_ms": [
+          22.811,
+          23.549,
+          22.466,
+          22.011,
+          22.128
+        ],
+        "process_wall_median_ms": 87.235,
+        "process_wall_samples_ms": [
+          87.456,
+          86.781,
+          85.403,
+          87.235,
+          90.651
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c3_02_active_and_revoked_since_disjoint",
+      "category_id": "C3",
+      "category_name": "since Revocation & Session Validity",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "Active session (!Revoke since 60s Grant) implies NOT (!Grant since 60s Revoke)",
+      "translation_correspondence": {
+        "dogwood_p": "(!Revoke{user_id}) since within 60s Grant{user_id}",
+        "dogwood_q": "!((!Grant{user_id}) since within 60s Revoke{user_id})",
+        "legos_p": "exists g:Grant in [d-60,d). !exists r:Revoke in (g,d)",
+        "legos_q": "!(exists r:Revoke in [d-60,d). !exists g:Grant in (r,d))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Grant,Revoke}::notice(input.user_id) <-> {Grant,Revoke}(user_id, time)",
+          "StrictTicks g != r forces either g < r (violates P) or r < g (violates !Q)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier2-exact-decidable",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "small-trace-mem0",
+            "expanded_occurrences_m": 2,
+            "switch_offset_s": 0,
+            "complete_k": 2
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier2-exact-decidable",
+        "bound_certificate": {
+          "kind": "small-trace-mem0",
+          "expanded_occurrences_m": 2,
+          "switch_offset_s": 0,
+          "complete_k": 2
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 2, switch_offset_s: 0, complete_k: 2 }",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 28.43,
+        "iqr_ms": 3.083,
+        "min_ms": 26.279,
+        "max_ms": 31.724,
+        "mean_ms": 29.14,
+        "samples_ms": [
+          28.43,
+          28.092,
+          26.279,
+          31.175,
+          31.724
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 2,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 27.257,
+        "iqr_ms": 0.099,
+        "min_ms": 26.862,
+        "max_ms": 28.369,
+        "mean_ms": 27.395,
+        "samples_ms": [
+          26.862,
+          27.195,
+          27.257,
+          28.369,
+          27.294
+        ],
+        "process_wall_median_ms": 89.987,
+        "process_wall_samples_ms": [
+          89.598,
+          89.987,
+          89.736,
+          92.171,
+          90.774
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c3_03_login_without_revocation_guard_bug",
+      "category_id": "C3",
+      "category_name": "since Revocation & Session Validity",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "Login within 60s without revocation guard violates (!Revoke since within 60s Login)",
+      "translation_correspondence": {
+        "dogwood_p": "formerly within 60s Login{user_id}",
+        "dogwood_q": "(!Revoke{user_id}) since within 60s Login{user_id}",
+        "legos_p": "exists l:Login in [d-60,d)",
+        "legos_q": "exists l:Login in [d-60,d). !exists r:Revoke in (l,d)",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Login,Revoke}::notice(input.user_id) <-> {Login,Revoke}(user_id, time)",
+          "SAT witness: Login < Revoke < Read within 60s"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 2, switch_offset_s: 0, complete_k: 2 }",
+        "replayed_event_count": 3,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 32.267,
+        "iqr_ms": 0.806,
+        "min_ms": 31.039,
+        "max_ms": 33.631,
+        "mean_ms": 32.374,
+        "samples_ms": [
+          32.87,
+          32.267,
+          32.064,
+          33.631,
+          31.039
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": null,
+        "model_event_count": 3,
+        "max_round": 3,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 2,
+        "vol_bound_configured": 10000,
+        "median_ms": 27.988,
+        "iqr_ms": 0.434,
+        "min_ms": 27.91,
+        "max_ms": 28.681,
+        "mean_ms": 28.186,
+        "samples_ms": [
+          28.681,
+          27.958,
+          27.91,
+          28.392,
+          27.988
+        ],
+        "process_wall_median_ms": 92.317,
+        "process_wall_samples_ms": [
+          94.367,
+          92.308,
+          92.317,
+          93.98,
+          91.531
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c3_03_login_without_revocation_guard_bug",
+          "event_count": 3,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c3_04_regrant_after_revoke_reopens_session",
+      "category_id": "C3",
+      "category_name": "since Revocation & Session Validity",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "Active session (!Revoke since 60s Grant) does NOT imply no Revoke within 120s (re-grant reopens)",
+      "translation_correspondence": {
+        "dogwood_p": "(!Revoke{user_id}) since within 60s Grant{user_id}",
+        "dogwood_q": "!(formerly within 120s Revoke{user_id})",
+        "legos_p": "exists g:Grant in [d-60,d). !exists r:Revoke in (g,d)",
+        "legos_q": "!(exists r:Revoke in [d-120,d))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Grant,Revoke}::notice(input.user_id) <-> {Grant,Revoke}(user_id, time)",
+          "SAT witness: Revoke < Grant < Read within 60s (fresh Grant reopens session)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "SmallTraceMem0 { expanded_occurrences_m: 2, switch_offset_s: 0, complete_k: 2 }",
+        "replayed_event_count": 3,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 33.484,
+        "iqr_ms": 1.567,
+        "min_ms": 30.687,
+        "max_ms": 34.258,
+        "mean_ms": 33.065,
+        "samples_ms": [
+          32.665,
+          30.687,
+          33.484,
+          34.232,
+          34.258
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": null,
+        "model_event_count": 3,
+        "max_round": 2,
+        "cegar_rule_additions": 2,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 32.484,
+        "iqr_ms": 0.36,
+        "min_ms": 32.075,
+        "max_ms": 33.553,
+        "mean_ms": 32.575,
+        "samples_ms": [
+          32.201,
+          32.075,
+          32.484,
+          33.553,
+          32.561
+        ],
+        "process_wall_median_ms": 96.742,
+        "process_wall_samples_ms": [
+          95.365,
+          95.574,
+          96.894,
+          98.272,
+          96.742
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c3_04_regrant_after_revoke_reopens_session",
+          "event_count": 3,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c4_01_account_binding_verify_approve_implies",
+      "category_id": "C4",
+      "category_name": "Cross-Event Data Field Binding",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Transfer",
+      "description": "Exists acc bound to VerifyAccount/ApproveAccount output and request account_id implies widened direct checks",
+      "translation_correspondence": {
+        "dogwood_p": "exists acc. (formerly 60s VerifyAccount{user_id, out:acc} && formerly 30s ApproveAccount{user_id, out:acc} && context.account_id == acc)",
+        "dogwood_q": "formerly 120s VerifyAccount{user_id, out:context.account_id} && formerly 60s ApproveAccount{user_id, out:context.account_id}",
+        "legos_p": "exists v:VerifyAccount in [d-60,d), a:ApproveAccount in [d-30,d). v.account_id = a.account_id = d.account_id",
+        "legos_q": "(exists v:VerifyAccount in [d-120,d) with v.account_id = d.account_id) & (exists a:ApproveAccount in [d-60,d) with a.account_id = d.account_id)",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.{user_id,account_id}) <-> Transfer(user_id, account_id, time)",
+          "App::Action::{VerifyAccount,ApproveAccount}::response(input.user_id, output.account_id) <-> {VerifyAccount,ApproveAccount}(user_id, account_id, time)",
+          "Dogwood exists(acc: String) equated to output.account_id & context.input.account_id <-> direct FOL* field equality (String <-> INT pure-equality bijection)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "bounded_inconclusive",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": {
+            "tier3-bounded-k": 8
+          },
+          "history_bound": 8,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "bounded-fallback",
+            "max_history_k": 8
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": {
+          "tier3-bounded-k": 8
+        },
+        "bound_certificate": {
+          "kind": "bounded-fallback",
+          "max_history_k": 8
+        },
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 288.604,
+        "iqr_ms": 0.781,
+        "min_ms": 287.149,
+        "max_ms": 288.886,
+        "mean_ms": 288.303,
+        "samples_ms": [
+          288.828,
+          287.149,
+          288.047,
+          288.604,
+          288.886
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 23.058,
+        "iqr_ms": 0.113,
+        "min_ms": 22.658,
+        "max_ms": 23.075,
+        "mean_ms": 22.965,
+        "samples_ms": [
+          22.658,
+          23.058,
+          22.96,
+          23.073,
+          23.075
+        ],
+        "process_wall_median_ms": 85.628,
+        "process_wall_samples_ms": [
+          88.638,
+          85.447,
+          85.628,
+          85.297,
+          86.302
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c4_02_cross_event_doc_token_join_implies",
+      "category_id": "C4",
+      "category_name": "Cross-Event Data Field Binding",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "Cross-event existential token_id join across VerifyDoc(60s) & ApproveDoc(30s) implies widened join (120s/60s)",
+      "translation_correspondence": {
+        "dogwood_p": "exists tok. (formerly 60s VerifyDoc{doc_id, out:tok} && formerly 30s ApproveDoc{doc_id, out:tok})",
+        "dogwood_q": "exists tok. (formerly 120s VerifyDoc{doc_id, out:tok} && formerly 60s ApproveDoc{doc_id, out:tok})",
+        "legos_p": "exists v:VerifyDoc in [d-60,d), a:ApproveDoc in [d-30,d). v.doc_id = a.doc_id = d.doc_id & v.token_id = a.token_id",
+        "legos_q": "exists v:VerifyDoc in [d-120,d), a:ApproveDoc in [d-60,d). v.doc_id = a.doc_id = d.doc_id & v.token_id = a.token_id",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.doc_id) <-> Read(doc_id, time)",
+          "App::Action::{VerifyDoc,ApproveDoc}::response(input.doc_id, output.token_id) <-> {VerifyDoc,ApproveDoc}(doc_id, token_id, time)",
+          "Pure cross-event existential join exists(tok) <-> exist([VerifyDoc, ApproveDoc], v.token_id == a.token_id)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "bounded_inconclusive",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": {
+            "tier3-bounded-k": 8
+          },
+          "history_bound": 8,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "bounded-fallback",
+            "max_history_k": 8
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": {
+          "tier3-bounded-k": 8
+        },
+        "bound_certificate": {
+          "kind": "bounded-fallback",
+          "max_history_k": 8
+        },
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 239.863,
+        "iqr_ms": 1.984,
+        "min_ms": 236.469,
+        "max_ms": 242.734,
+        "mean_ms": 239.664,
+        "samples_ms": [
+          236.469,
+          242.734,
+          239.863,
+          238.634,
+          240.618
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 3,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 23.265,
+        "iqr_ms": 0.429,
+        "min_ms": 22.932,
+        "max_ms": 23.882,
+        "mean_ms": 23.359,
+        "samples_ms": [
+          23.573,
+          23.265,
+          23.882,
+          22.932,
+          23.144
+        ],
+        "process_wall_median_ms": 88.679,
+        "process_wall_samples_ms": [
+          91.115,
+          88.848,
+          88.679,
+          87.533,
+          87.153
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c4_03_unbound_account_id_mismatch_bug",
+      "category_id": "C4",
+      "category_name": "Cross-Event Data Field Binding",
+      "expected_verdict": "sat",
+      "decision_action": "Transfer",
+      "description": "Unbound existential VerifyAccount output violates request account_id binding",
+      "translation_correspondence": {
+        "dogwood_p": "exists acc. formerly 60s VerifyAccount{user_id, output.account_id: acc}",
+        "dogwood_q": "formerly 60s VerifyAccount{user_id, output.account_id: context.input.account_id}",
+        "legos_p": "exists v:VerifyAccount in [d-60,d). v.user_id = d.user_id",
+        "legos_q": "exists v:VerifyAccount in [d-60,d). v.user_id = d.user_id & v.account_id = d.account_id",
+        "symbol_mapping": [
+          "App::Action::Transfer::request(input.{user_id,account_id}) <-> Transfer(user_id, account_id, time)",
+          "App::Action::VerifyAccount::response(input.user_id, output.account_id) <-> VerifyAccount(user_id, account_id, time)",
+          "SAT witness: VerifyAccount.account_id != Transfer.account_id"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": 2,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 37.451,
+        "iqr_ms": 2.524,
+        "min_ms": 35.862,
+        "max_ms": 39.601,
+        "mean_ms": 37.698,
+        "samples_ms": [
+          39.05,
+          37.451,
+          36.526,
+          35.862,
+          39.601
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 2,
+        "domain_size": null,
+        "model_event_count": 2,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 26.32,
+        "iqr_ms": 0.163,
+        "min_ms": 26.128,
+        "max_ms": 27.059,
+        "mean_ms": 26.44,
+        "samples_ms": [
+          26.265,
+          26.32,
+          27.059,
+          26.128,
+          26.428
+        ],
+        "process_wall_median_ms": 90.022,
+        "process_wall_samples_ms": [
+          89.858,
+          91.18,
+          91.058,
+          90.022,
+          89.592
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c4_03_unbound_account_id_mismatch_bug",
+          "event_count": 2,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c4_04_split_exists_token_mismatch_bug",
+      "category_id": "C4",
+      "category_name": "Cross-Event Data Field Binding",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "Split exists(tok1) && exists(tok2) violates shared cross-event token_id join",
+      "translation_correspondence": {
+        "dogwood_p": "(exists tok1. formerly 60s VerifyDoc{doc_id, out:tok1}) && (exists tok2. formerly 60s ApproveDoc{doc_id, out:tok2})",
+        "dogwood_q": "exists tok. (formerly 60s VerifyDoc{doc_id, out:tok} && formerly 60s ApproveDoc{doc_id, out:tok})",
+        "legos_p": "(exists v:VerifyDoc in [d-60,d)) & (exists a:ApproveDoc in [d-60,d))",
+        "legos_q": "exists v:VerifyDoc in [d-60,d), a:ApproveDoc in [d-60,d). v.token_id = a.token_id",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.doc_id) <-> Read(doc_id, time)",
+          "App::Action::{VerifyDoc,ApproveDoc}::response(input.doc_id, output.token_id) <-> {VerifyDoc,ApproveDoc}(doc_id, token_id, time)",
+          "SAT witness: VerifyDoc.token_id != ApproveDoc.token_id"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier3BoundedK(8)",
+        "fragment_classified": null,
+        "replayed_event_count": 9,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 52.255,
+        "iqr_ms": 1.484,
+        "min_ms": 47.764,
+        "max_ms": 53.353,
+        "mean_ms": 51.323,
+        "samples_ms": [
+          47.764,
+          52.255,
+          52.363,
+          53.353,
+          50.879
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 2,
+        "model_event_count": 3,
+        "max_round": 2,
+        "cegar_rule_additions": 2,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 33.515,
+        "iqr_ms": 0.577,
+        "min_ms": 33.326,
+        "max_ms": 34.561,
+        "mean_ms": 33.791,
+        "samples_ms": [
+          34.561,
+          33.488,
+          33.515,
+          34.065,
+          33.326
+        ],
+        "process_wall_median_ms": 98.216,
+        "process_wall_samples_ms": [
+          99.338,
+          98.806,
+          98.205,
+          98.216,
+          97.279
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c4_04_split_exists_token_mismatch_bug",
+          "event_count": 3,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c5_01_count3_30s_implies_count2_60s",
+      "category_id": "C5",
+      "category_name": "Small-Scale Event Counting & Mutual Exclusion",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "At least 3 Ping events within 30s implies at least 2 Ping events within 60s",
+      "translation_correspondence": {
+        "dogwood_p": "count(t: formerly within 30s (Ping{user_id} && tp(t))) >= 3",
+        "dogwood_q": "count(t: formerly within 60s (Ping{user_id} && tp(t))) >= 2",
+        "legos_p": "exists p1,p2,p3:Ping. d-30 <= p1 < p2 < p3 < d (same user_id)",
+        "legos_q": "exists q1,q2:Ping. d-60 <= q1 < q2 < d (same user_id)",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Ping::notice(input.user_id) <-> Ping(user_id, time)",
+          "Under StrictTicks, count(tp within W) >= k <-> exist([E]*k, d-W <= e1 < ... < ek < d)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier1-abstract-over",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "exists-count-finite",
+            "bucket_count": 3,
+            "feature_count": 4,
+            "full_slots_j": 48
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier1-abstract-over",
+        "bound_certificate": {
+          "kind": "exists-count-finite",
+          "bucket_count": 3,
+          "feature_count": 4,
+          "full_slots_j": 48
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 14.814,
+        "iqr_ms": 0.933,
+        "min_ms": 14.116,
+        "max_ms": 15.822,
+        "mean_ms": 15.024,
+        "samples_ms": [
+          15.65,
+          14.717,
+          14.814,
+          15.822,
+          14.116
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 4,
+        "domain_size": 4,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 23.945,
+        "iqr_ms": 0.337,
+        "min_ms": 23.641,
+        "max_ms": 24.927,
+        "mean_ms": 24.117,
+        "samples_ms": [
+          23.868,
+          23.641,
+          23.945,
+          24.927,
+          24.205
+        ],
+        "process_wall_median_ms": 87.57,
+        "process_wall_samples_ms": [
+          87.145,
+          87.57,
+          87.397,
+          89.491,
+          88.272
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c5_02_count2_write_export_mutex_unsat",
+      "category_id": "C5",
+      "category_name": "Small-Scale Event Counting & Mutual Exclusion",
+      "expected_verdict": "unbounded_unsat",
+      "decision_action": "Read",
+      "description": "(>=2 Write in 60s && Export in 60s) implies (Write in 120s && Export in 120s) mutex trigger",
+      "translation_correspondence": {
+        "dogwood_p": "count(t: formerly within 60s (Write{user_id} && tp(t))) >= 2 && formerly within 60s Export{user_id}",
+        "dogwood_q": "formerly within 120s Write{user_id} && formerly within 120s Export{user_id}",
+        "legos_p": "(exists w1<w2:Write in [d-60,d)) & (exists e:Export in [d-60,d))",
+        "legos_q": "(exists w:Write in [d-120,d)) & (exists e:Export in [d-120,d))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Write,Export}::notice(input.user_id) <-> {Write,Export}(user_id, time)",
+          "count >= 2 within 60s + Export within 60s implies mutex violation (Write & Export within 120s)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "unbounded_proved",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": {
+          "domain": "typed-image-domain",
+          "clock": "strict-ticks",
+          "mirror": "strict",
+          "decision_mode": "host-strict",
+          "engine_mode": "global",
+          "provider_tier": "none",
+          "tier_used": "tier1-abstract-over",
+          "max_phys_history": 4611686018427387903,
+          "schedule": {
+            "kind": "cold-start"
+          },
+          "bound_certificate": {
+            "kind": "integer-cone",
+            "dimension_d": 14,
+            "delta_cert": 1,
+            "full_slots_j": 168
+          },
+          "platform_contract": {
+            "require_response_after_allowed_request": false,
+            "require_at_most_one_outcome_per_request": false,
+            "require_unique_request_key": false
+          }
+        },
+        "tier_used": "tier1-abstract-over",
+        "bound_certificate": {
+          "kind": "integer-cone",
+          "dimension_d": 14,
+          "delta_cert": 1,
+          "full_slots_j": 168
+        },
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": null,
+        "witness_status": null,
+        "median_ms": 21.24,
+        "iqr_ms": 2.746,
+        "min_ms": 19.668,
+        "max_ms": 24.147,
+        "mean_ms": 21.704,
+        "samples_ms": [
+          24.147,
+          20.358,
+          21.24,
+          23.105,
+          19.668
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "unbounded_unsat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 4,
+        "domain_size": 4,
+        "model_event_count": null,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 23.332,
+        "iqr_ms": 0.409,
+        "min_ms": 22.943,
+        "max_ms": 23.865,
+        "mean_ms": 23.415,
+        "samples_ms": [
+          23.332,
+          23.865,
+          23.263,
+          22.943,
+          23.672
+        ],
+        "process_wall_median_ms": 86.541,
+        "process_wall_samples_ms": [
+          86.828,
+          86.541,
+          86.018,
+          85.401,
+          87.979
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": null,
+        "native_dogwood_cross_replay": null,
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c5_03_count2_60s_not_implies_count3_60s",
+      "category_id": "C5",
+      "category_name": "Small-Scale Event Counting & Mutual Exclusion",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "At least 2 Ping events within 60s does NOT imply at least 3 Ping events within 60s",
+      "translation_correspondence": {
+        "dogwood_p": "count(t: formerly within 60s (Ping{user_id} && tp(t))) >= 2",
+        "dogwood_q": "count(t: formerly within 60s (Ping{user_id} && tp(t))) >= 3",
+        "legos_p": "exists p1,p2:Ping. d-60 <= p1 < p2 < d (same user_id)",
+        "legos_q": "exists q1,q2,q3:Ping. d-60 <= q1 < q2 < q3 < d (same user_id)",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::Ping::notice(input.user_id) <-> Ping(user_id, time)",
+          "SAT witness: exactly 2 Ping events + Read (3 events total)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": 3,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 26.534,
+        "iqr_ms": 5.451,
+        "min_ms": 23.605,
+        "max_ms": 29.534,
+        "mean_ms": 26.611,
+        "samples_ms": [
+          23.605,
+          26.534,
+          23.965,
+          29.534,
+          29.417
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 3,
+        "domain_size": 2,
+        "model_event_count": 3,
+        "max_round": 2,
+        "cegar_rule_additions": 1,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 29.095,
+        "iqr_ms": 0.146,
+        "min_ms": 28.991,
+        "max_ms": 29.369,
+        "mean_ms": 29.138,
+        "samples_ms": [
+          28.991,
+          29.369,
+          29.19,
+          29.095,
+          29.044
+        ],
+        "process_wall_median_ms": 92.128,
+        "process_wall_samples_ms": [
+          94.015,
+          92.259,
+          92.128,
+          91.538,
+          91.773
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c5_03_count2_60s_not_implies_count3_60s",
+          "event_count": 3,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    },
+    {
+      "id": "c5_04_count2_write_mutex_window_gap",
+      "category_id": "C5",
+      "category_name": "Small-Scale Event Counting & Mutual Exclusion",
+      "expected_verdict": "sat",
+      "decision_action": "Read",
+      "description": "(>=2 Write in 120s && !Export in 60s) violates mutual exclusion !(Write in 120s && Export in 120s)",
+      "translation_correspondence": {
+        "dogwood_p": "count(t: formerly within 120s (Write{user_id} && tp(t))) >= 2 && !(formerly within 60s Export{user_id})",
+        "dogwood_q": "!(formerly within 120s Write{user_id} && formerly within 120s Export{user_id})",
+        "legos_p": "(exists w1<w2:Write in [d-120,d)) & !(exists e:Export in [d-60,d))",
+        "legos_q": "!((exists w:Write in [d-120,d)) & (exists e:Export in [d-120,d)))",
+        "symbol_mapping": [
+          "App::Action::Read::request(input.user_id) <-> Read(user_id, time)",
+          "App::Action::{Write,Export}::notice(input.user_id) <-> {Write,Export}(user_id, time)",
+          "SAT witness: Export in [d-120, d-61], 2 Writes in [d-120, d-1], Read at d (4 events)"
+        ]
+      },
+      "grimsel": {
+        "verdict": "sat_verified_replay",
+        "verdict_consistent_across_samples": true,
+        "proof_scope": null,
+        "tier_used": null,
+        "bound_certificate": null,
+        "tier_classified": "Tier2ExactDecidable",
+        "fragment_classified": "FlatMultiplicity",
+        "replayed_event_count": 16,
+        "witness_status": "VerifiedReplay",
+        "median_ms": 70.005,
+        "iqr_ms": 1.858,
+        "min_ms": 66.673,
+        "max_ms": 71.416,
+        "mean_ms": 69.283,
+        "samples_ms": [
+          68.231,
+          70.005,
+          71.416,
+          70.089,
+          66.673
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "soundness_mismatch": false
+      },
+      "legos_ibsc": {
+        "verdict": "sat",
+        "verdict_consistent_across_samples": true,
+        "reached_bound_or_volume": 4,
+        "domain_size": 1,
+        "model_event_count": 4,
+        "max_round": 2,
+        "cegar_rule_additions": 2,
+        "domain_expansions": 1,
+        "vol_bound_configured": 10000,
+        "median_ms": 37.99,
+        "iqr_ms": 4.75,
+        "min_ms": 32.715,
+        "max_ms": 39.097,
+        "mean_ms": 36.328,
+        "samples_ms": [
+          32.715,
+          39.097,
+          33.544,
+          38.294,
+          37.99
+        ],
+        "process_wall_median_ms": 101.461,
+        "process_wall_samples_ms": [
+          97.955,
+          107.645,
+          100.82,
+          102.614,
+          101.461
+        ],
+        "timeout_count": 0,
+        "fol_independent_check": {
+          "valid_trace": true,
+          "reason": null,
+          "p_holds": true,
+          "q_holds": false,
+          "violates_implication": true
+        },
+        "native_dogwood_cross_replay": {
+          "id": "c5_04_count2_write_mutex_window_gap",
+          "event_count": 4,
+          "dogwood_lhs_decision": "Allow",
+          "dogwood_rhs_decision": "Deny",
+          "verified_replay": true
+        },
+        "error": null,
+        "soundness_mismatch": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+permit ( principal, action == AgentCore::Action::"SellShares", resource )
+when {
+    context.input.shares <= 100
+    && temporal {
+        formerly within 1h AgentCore::Action::"ApproveSale"::response{
+            input.stock:     context.input.stock,
+            input.shares:    context.input.shares,
+            output.approved: true
+        }
+    }
+};

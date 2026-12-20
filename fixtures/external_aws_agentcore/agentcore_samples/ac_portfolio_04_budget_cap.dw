@@ -1,0 +1,23 @@
+// Base permit so the budget-cap forbid guard is active in standalone analysis:
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___execute_trade",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___execute_trade",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  exists (total: Long).
+  (sum amount for (amount: Long), (t: Timepoint).
+    where (formerly within 24h (
+      AgentCore::Action::"banking-assistant-tools___execute_trade"::request{
+        eventResource: resource,
+        input.cost: amount
+      } && tp(t)
+    ))
+  ) == total && total >= 60000
+};

@@ -1,0 +1,11 @@
+permit (
+    principal,
+    action in [
+        AgentCore::Action::"execute_trade",
+        AgentCore::Action::"rebalance_portfolio"
+    ],
+    resource == AgentCore::Gateway::"<arn>"
+)
+when temporal {
+    formerly within 15m AgentCore::Action::"interact_advisor"::response{eventResource: resource}
+};

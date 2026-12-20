@@ -1,0 +1,136 @@
+// Derived from awslabs/amazon-bedrock-agentcore-samples (commit f7a8ec5a):
+// 01-features/07-centralize-and-govern-your-ai-infrastructure/02-policy/03-temporal-policies/
+// bankingassistant/app/banking_assistant_tools/main.py
+
+namespace AgentCore {
+  entity OAuthUser;
+  entity Gateway;
+
+  // Banking tools
+  action "banking-assistant-tools___get_account_balance" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { account_id: String },
+      output?: { account_id: String, owner: String, frozen: Bool, currency: String }
+    }
+  };
+
+  action "banking-assistant-tools___transfer_funds" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { from_account: String, to_account: String, amount: Long, memo?: String },
+      output?: { transactionId: String, status: String, fromAccount: String, toAccount: String, amount: Long }
+    }
+  };
+
+  action "banking-assistant-tools___get_transaction_history" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { account_id: String, limit?: Long },
+      output?: { account_id: String, count: Long }
+    }
+  };
+
+  action "banking-assistant-tools___freeze_account" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { account_id: String, reason?: String },
+      output?: { account_id: String, frozen: Bool }
+    }
+  };
+
+  action "banking-assistant-tools___unfreeze_account" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { account_id: String },
+      output?: { account_id: String, frozen: Bool }
+    }
+  };
+
+  action "banking-assistant-tools___approve_transfer" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { transfer_id: String, approved_by: String, notes?: String },
+      output?: { transferId: String, status: String, approvedBy: String }
+    }
+  };
+
+  action "banking-assistant-tools___reject_transfer" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { transfer_id: String, rejected_by: String, reason?: String },
+      output?: { transferId: String, status: String, rejectedBy: String }
+    }
+  };
+
+  // Portfolio tools
+  action "banking-assistant-tools___get_client_profile" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { client_id: String },
+      output?: { clientId: String, name: String, riskTolerance: String }
+    }
+  };
+
+  action "banking-assistant-tools___load_portfolio" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String },
+      output?: { portfolioId: String, clientId: String }
+    }
+  };
+
+  action "banking-assistant-tools___get_market_price" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { symbol: String },
+      output?: { symbol: String, currency: String }
+    }
+  };
+
+  action "banking-assistant-tools___execute_trade" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String, symbol: String, action: String, shares: Long, cost: Long },
+      output?: { tradeId: String, portfolioId: String, symbol: String, action: String, shares: Long, status: String }
+    }
+  };
+
+  action "banking-assistant-tools___rebalance_portfolio" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String },
+      output?: { rebalanceId: String, portfolioId: String, status: String }
+    }
+  };
+
+  action "banking-assistant-tools___approve_trade" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { trade_request_id: String, approved_by: String, status: String, notes?: String },
+      output?: { tradeRequestId: String, status: String, approvedBy: String }
+    }
+  };
+
+  action "banking-assistant-tools___interact_advisor" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { advisor_id: String, action?: String, notes?: String },
+      output?: { advisorId: String, action: String }
+    }
+  };
+}

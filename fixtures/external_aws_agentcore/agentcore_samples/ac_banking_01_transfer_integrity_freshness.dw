@@ -1,0 +1,13 @@
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___transfer_funds",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 2m
+    AgentCore::Action::"banking-assistant-tools___get_account_balance"::response{
+      eventResource: resource,
+      input.account_id: context.input.to_account
+    }
+}
+when { context.input.amount > 0 && context.input.amount <= 10000 };

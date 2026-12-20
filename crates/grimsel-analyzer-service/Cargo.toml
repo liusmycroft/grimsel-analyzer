@@ -1,0 +1,38 @@
+[package]
+name = "grimsel-analyzer-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Asynchronous HTTP/SSE static analysis service with bounded cvc5 concurrency and persistent findings lifecycle."
+
+[lib]
+name = "grimsel_analyzer_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grimsel-analyzer-service"
+path = "src/main.rs"
+
+[dependencies]
+grimsel-analyzer = { path = "../grimsel-analyzer" }
+grimsel-symcc = { path = "../grimsel-symcc" }
+dogwood-language.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+redb.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-util.workspace = true
+futures-util.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

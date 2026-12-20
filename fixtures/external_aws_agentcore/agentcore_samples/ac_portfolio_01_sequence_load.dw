@@ -1,0 +1,9 @@
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___load_portfolio",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___get_client_profile"::response{ eventResource: resource }
+};

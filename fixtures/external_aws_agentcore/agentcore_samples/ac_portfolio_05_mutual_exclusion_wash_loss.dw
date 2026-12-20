@@ -1,0 +1,21 @@
+// Base permit so the wash-loss mutual-exclusion forbid guard is active:
+permit(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___execute_trade",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+);
+
+forbid(
+  principal,
+  action == AgentCore::Action::"banking-assistant-tools___execute_trade",
+  resource == AgentCore::Gateway::"<GATEWAY_ARN>"
+)
+when temporal {
+  formerly within 5m
+    AgentCore::Action::"banking-assistant-tools___execute_trade"::request{
+      input.symbol: context.input.symbol,
+      input.action: "buy",
+      eventResource: resource
+    }
+}
+when { context.input.action == "sell" && context.input.cost < 0 };

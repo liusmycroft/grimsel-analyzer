@@ -1,0 +1,106 @@
+// Derived from AWS Machine Learning Blog:
+// https://aws.amazon.com/blogs/machine-learning/securing-ai-agents-with-temporal-policies-in-amazon-bedrock-agentcore/
+
+namespace AgentCore {
+  entity OAuthUser;
+  entity Gateway;
+
+  action "FinTarget___get_client_profile" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { profile_id: String },
+      output?: { profile_id: String }
+    }
+  };
+
+  action "FinTarget___load_portfolio" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String },
+      output?: { portfolio_id: String }
+    }
+  };
+
+  action "FinTarget___rebalance_portfolio" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String },
+      output?: { status: String }
+    }
+  };
+
+  action "get_client_profile" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { profile_id: String },
+      output?: { profile_id: String }
+    }
+  };
+
+  action "get_market_price" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { symbol: String, cost: Long },
+      output?: { symbol: String, price: Long }
+    }
+  };
+
+  action "approve_trade" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { trade_id: String, status: String },
+      output?: { status: String }
+    }
+  };
+
+  action "execute_trade" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { profile_id: String, symbol: String, cost: Long },
+      output?: { trade_id: String, status: String }
+    }
+  };
+
+  action "execute_buy" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { stock_symbol: String, amount: Long },
+      output?: { status: String }
+    }
+  };
+
+  action "execute_sell" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { stock_symbol: String, profit: Long },
+      output?: { status: String }
+    }
+  };
+
+  action "rebalance_portfolio" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { portfolio_id: String },
+      output?: { status: String }
+    }
+  };
+
+  action "interact_advisor" appliesTo {
+    principal: [OAuthUser],
+    resource: [Gateway],
+    context: {
+      input: { advisor_id: String },
+      output?: { advisor_id: String }
+    }
+  };
+}

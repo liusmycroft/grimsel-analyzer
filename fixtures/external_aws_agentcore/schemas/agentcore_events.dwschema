@@ -1,0 +1,29 @@
+// Amazon Bedrock AgentCore event schema convention:
+// request (decision), response (input + output), error (input only),
+// carrying eventPrincipal and eventResource mirrors as documented in
+// awslabs/amazon-bedrock-agentcore-samples 03-temporal-policies/docs/predicates.md.
+
+decision event <A>::request {
+    ...inputs(A),
+    eventPrincipal: principalType(A),
+    eventResource:  resourceType(A),
+    requestId:      String,
+    sessionId:      String,
+}
+
+event <A>::response {
+    ...inputs(A),
+    ...outputs(A),
+    eventPrincipal: principalType(A),
+    eventResource:  resourceType(A),
+    requestId:      String,
+    sessionId:      String,
+}
+
+event <A>::error {
+    ...inputs(A),
+    eventPrincipal: principalType(A),
+    eventResource:  resourceType(A),
+    requestId:      String,
+    sessionId:      String,
+}

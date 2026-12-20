@@ -1,0 +1,9 @@
+permit (principal, action == AgentCore::Action::"FinTarget___load_portfolio", resource == AgentCore::Gateway::"<GATEWAY_ARN>")
+when temporal {
+    formerly within 5m (AgentCore::Action::"FinTarget___get_client_profile"::response{eventResource: resource})
+};
+
+permit (principal, action == AgentCore::Action::"FinTarget___rebalance_portfolio", resource == AgentCore::Gateway::"<GATEWAY_ARN>")
+when temporal {
+    formerly within 5m (AgentCore::Action::"FinTarget___load_portfolio"::response{eventResource: resource})
+};
