@@ -38,8 +38,31 @@ use crate::witness::{ProviderArgPath, ProviderModelTier, normalize_provider_arg_
 pub const I64_MIN_STR: &str = "(- 9223372036854775808)";
 pub const I64_MAX_STR: &str = "9223372036854775807";
 
-/// 跨签名或跨侧 `TemporalSort` 判别式冲突记录：`(字段路径, [(签名 ID, 声明 sort)])`。
+/// 跨侧 `TemporalSort` 判别式冲突记录：`(字段路径, [(签名 ID, 声明 sort)])`。
 pub type TrackedFieldSortCollision = (Vec<String>, Vec<(usize, TemporalSort)>);
+
+/// 时序编码器内部使用的强类型标量 sort 判别标签（用于按 `(field_path, sort_tag)` 命名独立 SMT 槽位存取器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemporalSortTag {
+    Bool,
+    Int,
+    Decimal,
+    String,
+    Entity,
+}
+
+impl TemporalSortTag {
+    /// Returns the short SMT identifier suffix for this scalar sort tag.
+    pub fn smt_suffix(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Decimal => "dec",
+            Self::String => "str",
+            Self::Entity => "ent",
+        }
+    }
+}
 
 /// 时序编码器内部使用的强类型标量 sort。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,6 +75,19 @@ pub enum TemporalSort {
     Entity {
         allowed_types: Vec<String>,
     },
+}
+
+impl TemporalSort {
+    /// Returns the discriminant tag of this scalar sort.
+    pub fn tag(&self) -> TemporalSortTag {
+        match self {
+            Self::Bool => TemporalSortTag::Bool,
+            Self::Int => TemporalSortTag::Int,
+            Self::Decimal => TemporalSortTag::Decimal,
+            Self::String => TemporalSortTag::String,
+            Self::Entity { .. } => TemporalSortTag::Entity,
+        }
+    }
 }
 
 /// 符号时序值载荷。
@@ -673,8 +709,10 @@ pub struct EventSigInfo {
 #[derive(Debug, Clone)]
 pub struct EventUniverse {
     pub signatures: Vec<EventSigInfo>,
-    /// 联合编码需要为每个历史槽声明 SMT 变量的引用字段路径 -> `TemporalSort`。
+    /// 联合编码需要为每个历史槽声明 SMT 变量的引用字段路径 -> 主 `TemporalSort`。
     pub tracked_fields: BTreeMap<Vec<String>, TemporalSort>,
+    /// 按 `(field_path, TemporalSortTag)` 索引的全部被追踪类型化字段，支持跨动作同名异类字段共存。
+    pub tracked_typed_fields: BTreeMap<(Vec<String>, TemporalSortTag), TemporalSort>,
     /// 当前 `RequestEnv` 对应动作的全部决策事件签名编号集合（为空表示该环境无可达决策点）。
     pub current_decision_sigs: Vec<usize>,
     /// 各侧（0=lhs, 1=rhs）的分区键路径列表（仅 `EngineMode::Partitioned` 且非空时有值）。
@@ -977,15 +1015,22 @@ impl EventUniverse {
         }
 
         let mut tracked_fields = BTreeMap::new();
+        let mut tracked_typed_fields: BTreeMap<(Vec<String>, TemporalSortTag), TemporalSort> =
+            BTreeMap::new();
         for path in referenced_paths {
-            let mut chosen: Option<TemporalSort> = None;
+            let mut by_tag: BTreeMap<TemporalSortTag, TemporalSort> = BTreeMap::new();
             for sig in &signatures {
                 if let Some((sort, _)) = sig.fields.get(&path) {
-                    chosen = Some(merge_temporal_sorts(chosen, sort.clone()));
+                    let tag = sort.tag();
+                    let prev = by_tag.remove(&tag);
+                    by_tag.insert(tag, merge_temporal_sorts(prev, sort.clone()));
                 }
             }
-            if let Some(sort) = chosen {
-                tracked_fields.insert(path, sort);
+            if let Some(first_sort) = by_tag.values().next().cloned() {
+                tracked_fields.insert(path.clone(), first_sort);
+            }
+            for (tag, sort) in by_tag {
+                tracked_typed_fields.insert((path.clone(), tag), sort);
             }
         }
 
@@ -1023,6 +1068,7 @@ impl EventUniverse {
         Self {
             signatures,
             tracked_fields,
+            tracked_typed_fields,
             current_decision_sigs,
             side_partition_keys,
             side_unlogged_isolation,
@@ -1041,31 +1087,81 @@ impl EventUniverse {
             .find(|s| s.namespace == ns && s.action == action && s.kind == kind)
     }
 
-    /// 返回所有存在跨签名或跨侧 `TemporalSort` 判别式冲突的被追踪字段路径及其声明列表。
+    /// Resolves the exact declared `TemporalSort` for `(sig_id, field_path)`.
+    pub fn sig_field_sort(&self, sig_id: usize, path: &[String]) -> Option<&TemporalSort> {
+        self.signatures
+            .get(sig_id)?
+            .fields
+            .get(path)
+            .map(|(sort, _)| sort)
+    }
+
+    /// Returns whether `(path, tag)` is tracked in this universe.
+    pub fn has_tracked_typed_field(&self, path: &[String], tag: TemporalSortTag) -> bool {
+        if !self.tracked_fields.contains_key(path) {
+            return false;
+        }
+        if self
+            .tracked_typed_fields
+            .contains_key(&(path.to_vec(), tag))
+        {
+            return true;
+        }
+        self.tracked_fields
+            .get(path)
+            .is_some_and(|s| s.tag() == tag)
+    }
+
+    /// Returns all active `((field_path, TemporalSortTag), TemporalSort)` entries,
+    /// staying synchronized with `tracked_fields` even when tests mutate or construct it directly.
+    pub fn iter_tracked_typed_fields(&self) -> Vec<((Vec<String>, TemporalSortTag), TemporalSort)> {
+        let mut out = Vec::new();
+        let mut covered_paths: BTreeSet<&Vec<String>> = BTreeSet::new();
+        for ((path, tag), sort) in &self.tracked_typed_fields {
+            if self.tracked_fields.contains_key(path) {
+                covered_paths.insert(path);
+                out.push(((path.clone(), *tag), sort.clone()));
+            }
+        }
+        for (path, sort) in &self.tracked_fields {
+            if !covered_paths.contains(path) {
+                out.push(((path.clone(), sort.tag()), sort.clone()));
+            }
+        }
+        out
+    }
+
+    /// 返回所有在同一事件签名上存在跨侧 `TemporalSort` 判别式冲突的被追踪字段路径及其声明列表。
+    /// 跨不同动作签名的同名异类字段已由 `(field_path, TemporalSortTag)` 独立存取器无碰撞承载。
     pub fn tracked_field_sort_collisions(&self) -> Vec<TrackedFieldSortCollision> {
         let mut out = Vec::new();
-        for (path, tracked_sort) in &self.tracked_fields {
-            let tracked_disc = std::mem::discriminant(tracked_sort);
+        for path in self.tracked_fields.keys() {
             let mut decls = Vec::new();
             let mut has_collision = false;
             for sig in &self.signatures {
-                if let Some((sig_sort, _)) = sig.fields.get(path) {
-                    if std::mem::discriminant(sig_sort) != tracked_disc {
-                        has_collision = true;
-                    }
-                    decls.push((sig.id, sig_sort.clone()));
-                }
+                let mut sig_disc: Option<std::mem::Discriminant<TemporalSort>> = None;
+                let mut sig_side_decls: Vec<TemporalSort> = Vec::new();
+                let mut sig_collision = false;
                 for side_map in sig.side_field_sorts.values() {
-                    if let Some(side_sort) = side_map.get(path)
-                        && std::mem::discriminant(side_sort) != tracked_disc
-                    {
-                        has_collision = true;
+                    if let Some(side_sort) = side_map.get(path) {
                         let side_disc = std::mem::discriminant(side_sort);
-                        if !decls.iter().any(|(sid, s)| {
-                            *sid == sig.id && std::mem::discriminant(s) == side_disc
-                        }) {
-                            decls.push((sig.id, side_sort.clone()));
+                        match sig_disc {
+                            None => sig_disc = Some(side_disc),
+                            Some(prev) if prev != side_disc => sig_collision = true,
+                            _ => {}
                         }
+                        if !sig_side_decls
+                            .iter()
+                            .any(|s| std::mem::discriminant(s) == side_disc)
+                        {
+                            sig_side_decls.push(side_sort.clone());
+                        }
+                    }
+                }
+                if sig_collision {
+                    has_collision = true;
+                    for s in sig_side_decls {
+                        decls.push((sig.id, s));
                     }
                 }
             }
@@ -5576,7 +5672,10 @@ impl SymFieldVar {
 pub struct SymEventSlot {
     pub sig_var: String,
     pub fixed_sig: Option<usize>,
+    /// 主字段映射（在 `fixed_sig` 确定时精确对应其签名 sort，否则对应首个声明 sort）。
     pub fields: BTreeMap<Vec<String>, SymFieldVar>,
+    /// 按 `(field_path, TemporalSortTag)` 索引的独立类型化存取器映射。
+    pub typed_fields: BTreeMap<(Vec<String>, TemporalSortTag), SymFieldVar>,
 }
 
 impl SymEventSlot {
@@ -5587,11 +5686,103 @@ impl SymEventSlot {
             .unwrap_or_else(SymVal::absent)
     }
 
+    pub fn field_var_for_sort(
+        &self,
+        path: &[String],
+        tag: TemporalSortTag,
+    ) -> Option<&SymFieldVar> {
+        if let Some(fv) = self.typed_fields.get(&(path.to_vec(), tag)) {
+            return Some(fv);
+        }
+        self.fields.get(path).filter(|fv| fv.sort.tag() == tag)
+    }
+
+    pub fn field_var_for_sig(&self, sig: &EventSigInfo, path: &[String]) -> Option<&SymFieldVar> {
+        let sort_tag = sig.fields.get(path)?.0.tag();
+        self.field_var_for_sort(path, sort_tag)
+    }
+
+    pub fn field_val_for_sort(&self, path: &[String], tag: TemporalSortTag) -> SymVal {
+        self.field_var_for_sort(path, tag)
+            .map(SymFieldVar::as_sym_val)
+            .unwrap_or_else(SymVal::absent)
+    }
+
+    pub fn field_val_for_sig(&self, sig: &EventSigInfo, path: &[String]) -> SymVal {
+        self.field_var_for_sig(sig, path)
+            .map(SymFieldVar::as_sym_val)
+            .unwrap_or_else(SymVal::absent)
+    }
+
+    /// Iterates all typed `(path, sort_tag, field_var)` entries on this slot,
+    /// falling back to `fields` for manually constructed unit-test slots.
+    pub fn iter_typed_fields(&self) -> Vec<(&[String], TemporalSortTag, &SymFieldVar)> {
+        if !self.typed_fields.is_empty() {
+            self.typed_fields
+                .iter()
+                .map(|((path, tag), fv)| (path.as_slice(), *tag, fv))
+                .collect()
+        } else {
+            self.fields
+                .iter()
+                .map(|(path, fv)| (path.as_slice(), fv.sort.tag(), fv))
+                .collect()
+        }
+    }
+
     pub fn matches_sig(&self, sig_id: usize) -> String {
         match self.fixed_sig {
             Some(f) if f == sig_id => "true".to_string(),
             Some(_) => "false".to_string(),
             None => format!("(= {} {sig_id})", self.sig_var),
+        }
+    }
+}
+
+fn sanitize_field_path_for_smt(path: &[String]) -> String {
+    path.iter()
+        .map(|seg| {
+            seg.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Encodes membership `slot.sig_var in target_ids` relative to `reachable_ids` using
+/// whichever side (inclusion vs complement exclusion) is smaller.
+fn encode_sig_membership(
+    slot: &SymEventSlot,
+    target_ids: &[usize],
+    reachable_ids: &[usize],
+) -> String {
+    if target_ids.is_empty() {
+        return "false".to_string();
+    }
+    if target_ids.len() >= reachable_ids.len() {
+        return "true".to_string();
+    }
+    let complement_len = reachable_ids.len().saturating_sub(target_ids.len());
+    if target_ids.len() <= complement_len {
+        let parts: Vec<String> = target_ids.iter().map(|&id| slot.matches_sig(id)).collect();
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        smt_or_many(&refs)
+    } else {
+        let target_set: BTreeSet<usize> = target_ids.iter().copied().collect();
+        let excl_parts: Vec<String> = reachable_ids
+            .iter()
+            .filter(|id| !target_set.contains(id))
+            .map(|&id| slot.matches_sig(id))
+            .collect();
+        let refs: Vec<&str> = excl_parts.iter().map(String::as_str).collect();
+        let excl = smt_or_many(&refs);
+        if excl == "false" {
+            "true".to_string()
+        } else if excl == "true" {
+            "false".to_string()
+        } else {
+            format!("(not {excl})")
         }
     }
 }
@@ -5723,31 +5914,56 @@ pub fn declare_event_slot(
         }
     };
 
+    let reachable_sigs: Vec<&EventSigInfo> = match allowed_sigs {
+        Some(allowed) if !allowed.is_empty() => allowed
+            .iter()
+            .filter_map(|&id| universe.signatures.get(id))
+            .collect(),
+        _ => universe.signatures.iter().collect(),
+    };
+    let reachable_ids: Vec<usize> = reachable_sigs.iter().map(|s| s.id).collect();
+    let restrict_to_reachable = allowed_sigs.is_some_and(|a| !a.is_empty());
+
     let mut fields = BTreeMap::new();
-    for (idx, (path, sort)) in universe.tracked_fields.iter().enumerate() {
-        let pres_var = em.declare_const(&format!("{tag}_f{idx}_p"), "Bool");
+    let mut typed_fields = BTreeMap::new();
+    for ((path, sort_tag), sort) in universe.iter_tracked_typed_fields() {
+        if restrict_to_reachable
+            && !reachable_sigs.iter().any(|sig| {
+                sig.fields
+                    .get(&path)
+                    .is_some_and(|(s, _)| s.tag() == sort_tag)
+            })
+        {
+            continue;
+        }
+        let accessor = format!(
+            "f_{}_{}",
+            sanitize_field_path_for_smt(&path),
+            sort_tag.smt_suffix()
+        );
+        let pres_var = em.declare_const(&format!("{tag}_{accessor}_p"), "Bool");
         em.query_value(pres_var.clone());
-        let (val_var, ty_var) = match sort {
+        let (val_var, ty_var) = match &sort {
             TemporalSort::Bool => {
-                let v = em.declare_const(&format!("{tag}_f{idx}_v"), "Bool");
+                let v = em.declare_const(&format!("{tag}_{accessor}_v"), "Bool");
                 em.query_value(v.clone());
                 (v, None)
             }
             TemporalSort::Int | TemporalSort::Decimal => {
-                let v = em.declare_const(&format!("{tag}_f{idx}_v"), "Int");
+                let v = em.declare_const(&format!("{tag}_{accessor}_v"), "Int");
                 em.assert(format!("(>= {v} {I64_MIN_STR})"));
                 em.assert(format!("(<= {v} {I64_MAX_STR})"));
                 em.query_value(v.clone());
                 (v, None)
             }
             TemporalSort::String => {
-                let v = em.declare_const(&format!("{tag}_f{idx}_v"), "String");
+                let v = em.declare_const(&format!("{tag}_{accessor}_v"), "String");
                 em.query_value(v.clone());
                 (v, None)
             }
             TemporalSort::Entity { allowed_types } => {
-                let ty = em.declare_const(&format!("{tag}_f{idx}_ty"), "String");
-                let eid = em.declare_const(&format!("{tag}_f{idx}_eid"), "String");
+                let ty = em.declare_const(&format!("{tag}_{accessor}_ty"), "String");
+                let eid = em.declare_const(&format!("{tag}_{accessor}_eid"), "String");
                 if !allowed_types.is_empty() {
                     let choices: Vec<String> = allowed_types
                         .iter()
@@ -5789,54 +6005,51 @@ pub fn declare_event_slot(
                 (eid, Some(ty))
             }
         };
-        fields.insert(
-            path.clone(),
-            SymFieldVar {
-                sort: sort.clone(),
-                pres_var,
-                val_var,
-                ty_var,
-            },
-        );
+        let fv = SymFieldVar {
+            sort: sort.clone(),
+            pres_var,
+            val_var,
+            ty_var,
+        };
+        let prefer_primary = fixed_sig
+            .and_then(|sid| universe.sig_field_sort(sid, &path))
+            .is_some_and(|s| s.tag() == sort_tag);
+        if prefer_primary || !fields.contains_key(&path) {
+            fields.insert(path.clone(), fv.clone());
+        }
+        typed_fields.insert((path, sort_tag), fv);
     }
 
     let slot = SymEventSlot {
         sig_var,
         fixed_sig,
         fields,
+        typed_fields,
     };
 
-    // 接入 `tracked_field_sort_collisions`：对当前槽位可达签名上存在跨签名/跨侧 sort 判别式冲突的字段保守标记。
+    // 接入 `tracked_field_sort_collisions`：对当前槽位可达签名上存在跨侧 sort 判别式冲突的字段保守标记。
     for (path, decls) in universe.tracked_field_sort_collisions() {
-        let tracked_disc = universe
-            .tracked_fields
-            .get(&path)
-            .map(std::mem::discriminant);
         let hits_slot = decls.is_empty()
-            || decls.iter().any(|(sig_id, s)| {
-                slot.matches_sig(*sig_id) != "false"
-                    && Some(std::mem::discriminant(s)) != tracked_disc
-            });
+            || decls
+                .iter()
+                .any(|(sig_id, _)| slot.matches_sig(*sig_id) != "false");
         if hits_slot {
             em.note_unsupported(format!(
-                "tracked field `{}` has a cross-signature or cross-side type conflict",
+                "tracked field `{}` has a cross-side type conflict",
                 path.join(".")
             ));
         }
     }
 
-    // 施加各签名的字段声明/必填/实体类型收窄约束。
-    for sig in &universe.signatures {
-        let is_sig = slot.matches_sig(sig.id);
-        if is_sig == "false" {
-            continue;
-        }
+    // 逐可达签名检查动态类型、跨侧类型不兼容与单侧可选字段差异。
+    let tracked_paths: BTreeSet<&Vec<String>> = universe.tracked_fields.keys().collect();
+    for sig in &reachable_sigs {
         let valid_sides = sig_valid_sides(sig);
         let all_valid_have_sorts = valid_sides.len() > 1
             && valid_sides
                 .iter()
                 .all(|s| sig.side_field_sorts.contains_key(s));
-        for (path, fv) in &slot.fields {
+        for &path in &tracked_paths {
             if sig.dynamic_any_fields.contains(path) {
                 em.note_unsupported(format!(
                     "referenced field `{}` of event signature {}::{}::{} has unknown or dynamic type",
@@ -5900,38 +6113,123 @@ pub fn declare_event_slot(
                     }
                 }
             }
-            match sig.fields.get(path) {
-                None => {
-                    let prem = smt_and_many(&[active_cond, &is_sig]);
-                    em.assert(format!("(=> {prem} (not {}))", fv.pres_var));
-                }
-                Some((sig_sort, required)) => {
-                    if std::mem::discriminant(sig_sort) != std::mem::discriminant(&fv.sort) {
-                        em.note_unsupported(format!(
-                            "field `{}` of event signature {}::{}::{} type ({sig_sort:?}) conflicts with shared slot type ({:?})",
-                            sig.namespace.join("::"),
-                            sig.action,
-                            sig.kind,
-                            path.join("."),
-                            fv.sort
-                        ));
+        }
+    }
+
+    // 小规模签名集合直接发射二元蕴含子句（利于 SAT/LIA 单元传播），大规模签名集合按逆否/分组形式压缩，避免 O(|sigs|*|fields|) 断言膨胀。
+    const COMPACT_SIG_ENCODING_THRESHOLD: usize = 24;
+    if reachable_sigs.len() <= COMPACT_SIG_ENCODING_THRESHOLD {
+        for sig in &reachable_sigs {
+            let is_sig = slot.matches_sig(sig.id);
+            if is_sig == "false" {
+                continue;
+            }
+            for ((path, sort_tag), fv) in &slot.typed_fields {
+                match sig.fields.get(path) {
+                    Some((sig_sort, required)) if sig_sort.tag() == *sort_tag => {
+                        if *required {
+                            let prem = smt_and_many(&[active_cond, &is_sig]);
+                            em.assert(format!("(=> {prem} {})", fv.pres_var));
+                        }
+                        if let (TemporalSort::Entity { allowed_types }, Some(ty_var)) =
+                            (sig_sort, &fv.ty_var)
+                            && !allowed_types.is_empty()
+                        {
+                            let choices: Vec<String> = allowed_types
+                                .iter()
+                                .map(|t| format!("(= {ty_var} {})", smt_str(t)))
+                                .collect();
+                            let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+                            let prem = smt_and_many(&[active_cond, &is_sig, &fv.pres_var]);
+                            em.assert(format!("(=> {prem} {})", smt_or_many(&refs)));
+                        }
                     }
-                    if *required {
+                    _ => {
                         let prem = smt_and_many(&[active_cond, &is_sig]);
-                        em.assert(format!("(=> {prem} {})", fv.pres_var));
+                        em.assert(format!("(=> {prem} (not {}))", fv.pres_var));
                     }
-                    if let (TemporalSort::Entity { allowed_types }, Some(ty_var)) =
+                }
+            }
+        }
+    } else {
+        for ((path, sort_tag), fv) in &slot.typed_fields {
+            let mut declaring_ids: Vec<usize> = Vec::new();
+            let mut required_ids: Vec<usize> = Vec::new();
+            let mut entity_narrow_groups: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
+
+            for sig in &reachable_sigs {
+                if let Some((sig_sort, required)) = sig.fields.get(path)
+                    && sig_sort.tag() == *sort_tag
+                {
+                    declaring_ids.push(sig.id);
+                    if *required {
+                        required_ids.push(sig.id);
+                    }
+                    if let (TemporalSort::Entity { allowed_types }, Some(_)) =
                         (sig_sort, &fv.ty_var)
                         && !allowed_types.is_empty()
                     {
-                        let choices: Vec<String> = allowed_types
-                            .iter()
-                            .map(|t| format!("(= {ty_var} {})", smt_str(t)))
-                            .collect();
-                        let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
-                        let prem = smt_and_many(&[active_cond, &is_sig, &fv.pres_var]);
-                        em.assert(format!("(=> {prem} {})", smt_or_many(&refs)));
+                        let needs_narrow = match &fv.sort {
+                            TemporalSort::Entity {
+                                allowed_types: slot_allowed,
+                            } => slot_allowed != allowed_types,
+                            _ => true,
+                        };
+                        if needs_narrow {
+                            entity_narrow_groups
+                                .entry(allowed_types.clone())
+                                .or_default()
+                                .push(sig.id);
+                        }
                     }
+                }
+            }
+
+            let absent_count = reachable_ids.len().saturating_sub(declaring_ids.len());
+            if absent_count > 0 {
+                if declaring_ids.is_empty() {
+                    if active_cond == "true" {
+                        em.assert(format!("(not {})", fv.pres_var));
+                    } else {
+                        em.assert(format!("(=> {active_cond} (not {}))", fv.pres_var));
+                    }
+                } else if declaring_ids.len() <= absent_count {
+                    let in_decl = encode_sig_membership(&slot, &declaring_ids, &reachable_ids);
+                    let prem = smt_and_many(&[active_cond, &fv.pres_var]);
+                    em.assert(format!("(=> {prem} {in_decl})"));
+                } else {
+                    let decl_set: BTreeSet<usize> = declaring_ids.iter().copied().collect();
+                    let absent_ids: Vec<usize> = reachable_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !decl_set.contains(id))
+                        .collect();
+                    let in_abs = encode_sig_membership(&slot, &absent_ids, &reachable_ids);
+                    let prem = smt_and_many(&[active_cond, &in_abs]);
+                    em.assert(format!("(=> {prem} (not {}))", fv.pres_var));
+                }
+            }
+
+            if !required_ids.is_empty() {
+                let in_req = encode_sig_membership(&slot, &required_ids, &reachable_ids);
+                let prem = smt_and_many(&[active_cond, &in_req]);
+                if prem == "true" {
+                    em.assert(fv.pres_var.clone());
+                } else {
+                    em.assert(format!("(=> {prem} {})", fv.pres_var));
+                }
+            }
+
+            if let Some(ty_var) = &fv.ty_var {
+                for (allowed_types, group_ids) in entity_narrow_groups {
+                    let in_group = encode_sig_membership(&slot, &group_ids, &reachable_ids);
+                    let choices: Vec<String> = allowed_types
+                        .iter()
+                        .map(|t| format!("(= {ty_var} {})", smt_str(t)))
+                        .collect();
+                    let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+                    let prem = smt_and_many(&[active_cond, &in_group, &fv.pres_var]);
+                    em.assert(format!("(=> {prem} {})", smt_or_many(&refs)));
                 }
             }
         }
@@ -5994,7 +6292,7 @@ pub fn declare_event_slot(
             let primary_side_valid = valid_sides.contains(&0);
             let mut deferred_pins: BTreeSet<Vec<String>> = BTreeSet::new();
             for pin in shared_pins {
-                if let Some(fv) = slot.fields.get(pin.field_path()) {
+                if let Some(fv) = slot.field_var_for_sig(sig, pin.field_path()) {
                     if primary_side_valid
                         && is_symmetric_pin(pin)
                         && bound_mirrors.insert(pin.field_path().to_vec())
@@ -6052,7 +6350,7 @@ pub fn declare_event_slot(
             ] {
                 let field_path = vec![field_name.to_string()];
                 if should_globally_mirror_scope_field(sig, &valid_sides, &field_path)
-                    && let Some(fv) = slot.fields.get(&field_path)
+                    && let Some(fv) = slot.field_var_for_sig(sig, &field_path)
                 {
                     if let Some(reason) = scope_val.unsupported_reason() {
                         em.note_unsupported(reason.to_string());
@@ -6070,7 +6368,7 @@ pub fn declare_event_slot(
     slot
 }
 
-/// 计算单侧事件符合性谓词 $\operatorname{EventOK}_\nu(u)$（按侧隔离 pin 与当前步镜像判定）。
+/// 计算单侧事件符合性谓词 $\operatorname{EventOK}_\nu(u)$（按侧隔离 pin 与当前步镜像判定，并按等价条件分组压缩大签名表）。
 pub fn side_event_ok(
     slot: &SymEventSlot,
     side_idx: usize,
@@ -6079,19 +6377,32 @@ pub fn side_event_ok(
     current_bridge: Option<&CedarBridge>,
     em: &mut SmtEmitter,
 ) -> String {
-    let mut branches = Vec::new();
+    let reachable_ids: Vec<usize> = universe
+        .signatures
+        .iter()
+        .filter(|sig| slot.matches_sig(sig.id) != "false")
+        .map(|sig| sig.id)
+        .collect();
+    let entity_slot_fields: Vec<(&[String], &SymFieldVar)> = slot
+        .iter_typed_fields()
+        .into_iter()
+        .filter(|(_, tag, fv)| *tag == TemporalSortTag::Entity && fv.ty_var.is_some())
+        .map(|(path, _, fv)| (path, fv))
+        .collect();
+    let compact_grouping = reachable_ids.len() > 24;
+    let mut direct_branches: Vec<String> = Vec::new();
+    let mut grouped_conds: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for sig in &universe.signatures {
         if !sig.side_valid.get(side_idx).copied().unwrap_or(false) {
             continue;
         }
-        let is_sig = slot.matches_sig(sig.id);
-        if is_sig == "false" {
+        if slot.matches_sig(sig.id) == "false" {
             continue;
         }
-        let mut conds = vec![is_sig];
+        let mut conds: Vec<String> = Vec::new();
         if let Some(req_paths) = sig.side_required_fields.get(&side_idx) {
             for req_path in req_paths {
-                if let Some(fv) = slot.fields.get(req_path)
+                if let Some(fv) = slot.field_var_for_sig(sig, req_path)
                     && !conds.contains(&fv.pres_var)
                 {
                     conds.push(fv.pres_var.clone());
@@ -6100,9 +6411,10 @@ pub fn side_event_ok(
         }
         if let Some(side_sorts) = sig.side_field_sorts.get(&side_idx) {
             for (path, side_sort) in side_sorts {
-                if let (TemporalSort::Entity { allowed_types }, Some(fv)) =
-                    (side_sort, slot.fields.get(path))
-                    && let Some(ty_var) = &fv.ty_var
+                if let (TemporalSort::Entity { allowed_types }, Some(fv)) = (
+                    side_sort,
+                    slot.field_var_for_sort(path, TemporalSortTag::Entity),
+                ) && let Some(ty_var) = &fv.ty_var
                     && !allowed_types.is_empty()
                 {
                     let choices: Vec<String> = allowed_types
@@ -6115,7 +6427,7 @@ pub fn side_event_ok(
             }
         }
         if let Some(side_enums) = universe.side_enum_entities.get(&side_idx) {
-            for (path, fv) in &slot.fields {
+            for &(path, fv) in &entity_slot_fields {
                 let Some(ty_var) = &fv.ty_var else {
                     continue;
                 };
@@ -6168,7 +6480,7 @@ pub fn side_event_ok(
         if mirror != MirrorMode::Unchecked {
             if let Some(pins) = sig.side_pins.get(side_idx) {
                 for pin in pins {
-                    if let Some(fv) = slot.fields.get(pin.field_path()) {
+                    if let Some(fv) = slot.field_var_for_sig(sig, pin.field_path()) {
                         if !conds.contains(&fv.pres_var) {
                             conds.push(fv.pres_var.clone());
                         }
@@ -6204,7 +6516,7 @@ pub fn side_event_ok(
                     if need_per_side
                         && side_declares_field(sig, side_idx, &field_path)
                         && !side_has_any_pin_for(sig, side_idx, &field_path)
-                        && let Some(fv) = slot.fields.get(&field_path)
+                        && let Some(fv) = slot.field_var_for_sig(sig, &field_path)
                     {
                         if let Some(reason) = scope_val.unsupported_reason() {
                             em.note_unsupported(reason.to_string());
@@ -6247,7 +6559,7 @@ pub fn side_event_ok(
                 for group in mirrors_by_source.values() {
                     let fvs: Vec<(&[String], &SymFieldVar)> = group
                         .iter()
-                        .filter_map(|p| slot.fields.get(p).map(|fv| (p.as_slice(), fv)))
+                        .filter_map(|p| slot.field_var_for_sig(sig, p).map(|fv| (p.as_slice(), fv)))
                         .collect();
                     let Some(((first_path, first_fv), rest)) = fvs.split_first() else {
                         continue;
@@ -6276,15 +6588,40 @@ pub fn side_event_ok(
                 }
             }
         }
-        let refs: Vec<&str> = conds.iter().map(String::as_str).collect();
-        branches.push(smt_and_many(&refs));
+        if compact_grouping {
+            let refs: Vec<&str> = conds.iter().map(String::as_str).collect();
+            let cond_expr = smt_and_many(&refs);
+            if cond_expr != "false" {
+                grouped_conds.entry(cond_expr).or_default().push(sig.id);
+            }
+        } else {
+            let mut branch_conds = Vec::with_capacity(conds.len() + 1);
+            branch_conds.push(slot.matches_sig(sig.id));
+            branch_conds.extend(conds);
+            let refs: Vec<&str> = branch_conds.iter().map(String::as_str).collect();
+            direct_branches.push(smt_and_many(&refs));
+        }
     }
+    let branches = if compact_grouping {
+        let mut grouped = Vec::with_capacity(grouped_conds.len());
+        for (cond_expr, group_ids) in grouped_conds {
+            let in_group = encode_sig_membership(slot, &group_ids, &reachable_ids);
+            grouped.push(smt_and_many(&[&in_group, &cond_expr]));
+        }
+        grouped
+    } else {
+        direct_branches
+    };
     let refs: Vec<&str> = branches.iter().map(String::as_str).collect();
     let expr = smt_or_many(&refs);
-    em.define_fun(&format!("evok_s{side_idx}"), "Bool", &expr)
+    if expr == "true" || expr == "false" {
+        expr
+    } else {
+        em.define_fun(&format!("evok_s{side_idx}"), "Bool", &expr)
+    }
 }
 
-/// 计算两个槽在给定分区键向量上是否同键。
+/// 计算两个槽在给定分区键向量上是否同键（跨签名多类型化存取器逐类型对齐）。
 pub fn same_partition_key(
     slot_a: &SymEventSlot,
     slot_b: &SymEventSlot,
@@ -6293,14 +6630,25 @@ pub fn same_partition_key(
     if partition_keys.is_empty() {
         return "true".to_string();
     }
-    let eqs: Vec<String> = partition_keys
-        .iter()
-        .map(|pk| {
-            let va = slot_a.field_val(pk);
-            let vb = slot_b.field_val(pk);
-            sym_opt_dom_eq(Some(&va), Some(&vb))
-        })
-        .collect();
+    let mut eqs: Vec<String> = Vec::with_capacity(partition_keys.len());
+    for pk in partition_keys {
+        let mut tags: BTreeSet<TemporalSortTag> = BTreeSet::new();
+        for (p, tag, _) in slot_a.iter_typed_fields() {
+            if p == pk.as_slice() {
+                tags.insert(tag);
+            }
+        }
+        for (p, tag, _) in slot_b.iter_typed_fields() {
+            if p == pk.as_slice() {
+                tags.insert(tag);
+            }
+        }
+        for tag in tags {
+            let va = slot_a.field_val_for_sort(pk, tag);
+            let vb = slot_b.field_val_for_sort(pk, tag);
+            eqs.push(sym_opt_dom_eq(Some(&va), Some(&vb)));
+        }
+    }
     let refs: Vec<&str> = eqs.iter().map(String::as_str).collect();
     smt_and_many(&refs)
 }
@@ -6350,7 +6698,7 @@ mod tests {
     }
 
     #[test]
-    fn s2_cross_signature_tracked_fields_sort_collision_marks_unsupported() {
+    fn cross_signature_heterogeneous_field_sorts_use_independent_typed_accessors() {
         let schema_src = r#"
             namespace Demo {
                 entity Agent;
@@ -6387,16 +6735,17 @@ mod tests {
             .find(|e| AsRef::<str>::as_ref(e.env().action().id()) == "C")
             .expect("action C env");
         let universe = EventUniverse::build(&[&bundle], env_c.env());
-        let collisions = universe.tracked_field_sort_collisions();
-        assert_eq!(collisions.len(), 1);
-        assert_eq!(
-            collisions[0].0,
-            vec!["input".to_string(), "value".to_string()]
+        assert!(
+            universe.tracked_field_sort_collisions().is_empty(),
+            "cross-signature heterogeneous field sorts must not produce a sort collision"
         );
+        let value_path = vec!["input".to_string(), "value".to_string()];
+        assert!(universe.has_tracked_typed_field(&value_path, TemporalSortTag::Int));
+        assert!(universe.has_tracked_typed_field(&value_path, TemporalSortTag::String));
 
         let mut em = SmtEmitter::new(1);
         let bridge = dummy_bridge("p_eid", "r_eid");
-        let _slot = declare_event_slot(
+        let slot = declare_event_slot(
             &mut em,
             &universe,
             "h0",
@@ -6407,9 +6756,26 @@ mod tests {
             "true",
         );
         assert!(
-            !em.unsupported_reasons.is_empty(),
-            "cross-signature sort collision must record unsupported reason"
+            em.unsupported_reasons.is_empty(),
+            "cross-signature heterogeneous field sorts must not mark unsupported: {:?}",
+            em.unsupported_reasons
         );
+        let sig_a = universe
+            .find_sig(&["Demo".into(), "Action".into()], "A", "request")
+            .expect("A::request");
+        let sig_b = universe
+            .find_sig(&["Demo".into(), "Action".into()], "B", "request")
+            .expect("B::request");
+        let fv_a = slot
+            .field_var_for_sig(sig_a, &value_path)
+            .expect("typed int accessor");
+        let fv_b = slot
+            .field_var_for_sig(sig_b, &value_path)
+            .expect("typed string accessor");
+        assert_eq!(fv_a.sort, TemporalSort::Int);
+        assert_eq!(fv_b.sort, TemporalSort::String);
+        assert!(fv_a.val_var.contains("f_input_value_int"));
+        assert!(fv_b.val_var.contains("f_input_value_str"));
     }
 
     #[test]
@@ -6782,6 +7148,7 @@ mod tests {
                 )]),
             }],
             tracked_fields: BTreeMap::from([(role_path, role_sort)]),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -7060,6 +7427,7 @@ mod tests {
                 side_field_sorts: BTreeMap::new(),
             }],
             tracked_fields: BTreeMap::from([(f_constrained, s_constrained), (f_open, s_open)]),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],

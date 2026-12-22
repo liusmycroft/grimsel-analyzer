@@ -328,6 +328,12 @@ type McpCallInput = {
   uri?: String
 };
 
+// The reply on the `output` of an `mcp:call` or per-tool MCP response event.
+type McpCallOutput = {
+  outcome?: String,
+  content_sha256?: String
+};
+
 // One action with a typed context, for EVERY MCP method, NOT one generated action per
 // tool: a generated group action is never raised, so a temporal rule against it counts
 // nothing — a fail-open (groups removed by commit `cbd983e`). The
@@ -340,7 +346,7 @@ type McpCallInput = {
 action "mcp:call" appliesTo {
   principal: Agent,
   resource: Resource,
-  context: { input: McpCallInput, dbox?: DboxCtx }
+  context: { input: McpCallInput, output?: McpCallOutput, dbox?: DboxCtx }
 };
 
 // ── Per-tool typed actions ──────────────────────────────────────────────────
@@ -390,6 +396,9 @@ type DboxCtx = {
   res_conf?: Set<String>,
   res_integ?: Set<String>,
   res_tags?: Set<String>,
+  scoped_targets: Set<String>,
+  scoped_channels: Set<String>,
+  scoped_pair_matched: Bool,
   transition?: DboxTransition,
   risk: Long
 };
@@ -983,6 +992,11 @@ mod tests {
         assert!(actions.contains("removed_integ_classes: Set<String>"));
         assert!(actions.contains("clearance?: Set<String>"));
         assert!(actions.contains("res_tags?: Set<String>"));
+        assert!(actions.contains("scoped_targets: Set<String>"));
+        assert!(actions.contains("scoped_channels: Set<String>"));
+        assert!(actions.contains("scoped_pair_matched: Bool"));
+        assert!(actions.contains("type McpCallOutput ="));
+        assert!(actions.contains("output?: McpCallOutput"));
         assert!(actions.contains(r#"action "operation:review_status""#));
         assert!(actions.contains("payload_conf_classes: Set<String>"));
         assert!(actions.contains("direct_roles: Set<String>"));

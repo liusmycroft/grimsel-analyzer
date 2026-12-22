@@ -83,12 +83,16 @@ pub fn encode_tier2_flat_multiplicity_with_windows(
     em: &mut SmtEmitter,
 ) -> Tier2EncodedMeta {
     let mut windows: BTreeSet<u64> = extra_windows.iter().copied().collect();
-    for &(bundle, _) in sides {
-        let mut stats = crate::tier::FlatFragmentStats::default();
+    for &(bundle, bridge) in sides {
         for leaf in bundle.executable_leaves() {
-            let _ = crate::tier::analyze_flat_condition(&leaf.condition, &mut stats);
+            if !bridge.leaf_smt.contains_key(&leaf.id) {
+                continue;
+            }
+            let mut stats = crate::tier::FlatFragmentStats::default();
+            if crate::tier::analyze_flat_condition(&leaf.condition, &mut stats) {
+                windows.extend(stats.windows);
+            }
         }
-        windows.extend(stats.windows);
     }
     let buckets = build_age_buckets(&windows, config.clock);
 
@@ -813,7 +817,7 @@ impl<'a> Tier2SideCx<'a> {
         let mut conds = vec![head_eq];
         let mut new_binds: BTreeMap<String, SymVal> = BTreeMap::new();
         for arg in &p.args {
-            let fval = slot.field_val(&arg.field_path());
+            let fval = slot.field_val_for_sig(sig, &arg.field_path());
             if fval.is_statically_absent() {
                 return "false".to_string();
             }

@@ -97,6 +97,7 @@ fn empty_bapa_meta(plan: &BapaDistinctPlan, ts_var: &str) -> BapaEncodedMeta {
         sig_var: "cur_sig".to_string(),
         fixed_sig: Some(0),
         fields: BTreeMap::new(),
+        typed_fields: BTreeMap::new(),
     };
     BapaEncodedMeta {
         plan: plan.clone(),
@@ -2481,4 +2482,109 @@ async fn audit_20_request_domain_narrowing_and_bounded_tier3_honest_gating() {
         }],
     );
     assert!(!bounded_cmp.passed && bounded_cmp.inconclusive);
+}
+
+/// Audit #21 (Tier-2 flat multiplicity active-leaf window consistency under `StrictTicks`):
+/// Active action `A` only references `count_within(60s) >= 50` (1 window bucket), while an
+/// inactive action `B` references 5 smaller windows `{10s, 20s, 30s, 40s, 50s}`.
+/// Under `ClockDiscipline::StrictTicks`, Tier-2 bucket construction must filter windows strictly
+/// to active leaves (`bridge.leaf_smt.contains_key(&leaf.id)`), otherwise inactive windows split
+/// `[0, 60]` into 6 sub-buckets whose per-bucket capacity is `< 50` for the certified slot budget,
+/// causing a false `Proved` on a concretely reachable 50-event trace.
+#[tokio::test]
+async fn audit_21_tier2_active_leaf_windows_strict_ticks_soundness() {
+    let cedar_schema = r#"
+        entity User;
+        entity Res;
+        action "Ev" appliesTo { principal: [User], resource: [Res] };
+        action "A" appliesTo { principal: [User], resource: [Res] };
+        action "B" appliesTo { principal: [User], resource: [Res] };
+    "#;
+    let event_schema = r#"
+        decision event <A>::request {
+            callerPrincipal: principalType(A),
+            callerResource: resourceType(A),
+            requestId: String,
+        }
+    "#;
+    let policy_src = r#"
+        @id("allow_A_when_50_in_60s")
+        permit (principal, action == Action::"A", resource)
+        when {
+            temporal {
+                count_within(60s, Action::"Ev"::request{}) >= 50
+            }
+        };
+
+        @id("allow_B_with_5_small_windows")
+        permit (principal, action == Action::"B", resource)
+        when {
+            temporal {
+                count_within(10s, Action::"Ev"::request{}) >= 1 &&
+                count_within(20s, Action::"Ev"::request{}) >= 1 &&
+                count_within(30s, Action::"Ev"::request{}) >= 1 &&
+                count_within(40s, Action::"Ev"::request{}) >= 1 &&
+                count_within(50s, Action::"Ev"::request{}) >= 1
+            }
+        };
+
+        @id("forbid_B")
+        forbid (principal, action == Action::"B", resource);
+    "#;
+
+    let policy_schema = PolicySchema::from_cedarschema_str(cedar_schema).expect("policy schema");
+    let service_schema = ServiceSchema::builder()
+        .event_schema_str(event_schema)
+        .build()
+        .expect("service schema");
+
+    // 1. Concrete execution in Dogwood native Authorizer with StrictTicks:
+    //    50 `Ev` events at t = 1..=50 followed by `A` at t = 60 must be Allowed.
+    let lowered_exec =
+        dogwood_language::LoweredPolicySet::from_str(policy_src, &service_schema, &policy_schema)
+            .expect("lower policy set");
+    let mut auth = DogwoodAuthorizer::builder(lowered_exec)
+        .build()
+        .expect("authorizer");
+    for t in 1i64..=50 {
+        let ev = Event::builder_for(&["Action"], "Ev", "request")
+            .principal_for("User", "alice")
+            .resource_for("Res", "r1")
+            .timestamp(t)
+            .logged_field("requestId", Value::String(format!("ev-{t}")))
+            .build();
+        let _ = auth.submit(&ev).expect("submit Ev");
+    }
+    let ev_a = Event::builder_for(&["Action"], "A", "request")
+        .principal_for("User", "alice")
+        .resource_for("Res", "r1")
+        .timestamp(60)
+        .logged_field("requestId", Value::String("req-a".to_string()))
+        .build();
+    let resp_a = auth.submit(&ev_a).expect("submit A").expect("decision");
+    assert_eq!(
+        resp_a.decision(),
+        dogwood_language::Decision::Allow,
+        "Concrete 50-event StrictTicks trace on Action::A must return Decision::Allow"
+    );
+
+    // 2. Symbolic check_always_denies under ClockDiscipline::StrictTicks must return
+    //    Counterexample (with VerifiedReplay), never false Proved.
+    let cfg = AnalysisConfig {
+        clock: ClockDiscipline::StrictTicks,
+        ..test_cfg()
+    };
+    let bundle =
+        CompiledDogwoodBundle::from_source(policy_src, &service_schema, &policy_schema, &cfg)
+            .expect("compile bundle");
+    let outcome = check_always_denies(&bundle, &cfg)
+        .await
+        .expect("check_always_denies");
+    assert!(
+        matches!(
+            &outcome,
+            CheckOutcome::Counterexample { witness } if witness.status == WitnessStatus::VerifiedReplay
+        ),
+        "StrictTicks check_always_denies on mixed-window policy must return VerifiedReplay Counterexample (never false Proved), got: {outcome:?}"
+    );
 }

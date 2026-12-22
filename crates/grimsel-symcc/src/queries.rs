@@ -26,10 +26,11 @@ use crate::encoder::tier2::{
 use crate::encoder::tier3::{Tier3EncodedMeta, encode_tier3_bounded};
 use crate::encoder::{
     CedarAnchorPlan, CedarBridge, EventSigInfo, EventUniverse, I64_MAX_STR, I64_MIN_STR,
-    SmtEmitter, SymEventSlot, SymPayload, SymVal, TemporalSort, assert_provider_bindings_no_error,
-    build_cedar_anchor_plan, declare_event_slot, emit_dual_side_cedar_bridge,
-    emit_provider_constraints, emit_shared_entity_store_bridge, mirror_eq_expr, same_partition_key,
-    side_event_ok, smt_and_many, smt_or_many, sym_dom_eq, sym_opt_dom_eq,
+    SmtEmitter, SymEventSlot, SymPayload, SymVal, TemporalSort, TemporalSortTag,
+    assert_provider_bindings_no_error, build_cedar_anchor_plan, declare_event_slot,
+    emit_dual_side_cedar_bridge, emit_provider_constraints, emit_shared_entity_store_bridge,
+    mirror_eq_expr, same_partition_key, side_event_ok, smt_and_many, smt_or_many, sym_dom_eq,
+    sym_opt_dom_eq,
 };
 use crate::session::CompiledBaseScript;
 use crate::sexpr::{
@@ -87,15 +88,285 @@ fn find_emitter_var_by_tag(value_queries: &[String], frame_id: u64, tag: &str) -
         .cloned()
 }
 
-/// 判定事件签名是否匹配动作字符串（支持 `Ns::Action::"Act"` 与可选 `::kind` 后缀）。
-pub fn sig_matches_action_spec(sig: &EventSigInfo, spec: &str) -> bool {
-    let full_action = if sig.namespace.is_empty() {
-        format!("\"{}\"", sig.action)
+/// Matches `text` against a `*`-wildcard glob pattern (each `*` matches zero or more characters).
+/// Uses standard two-pointer star backtracking (worst-case O(|pattern| * |text|), O(1) extra space).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActionNsSpec {
+    /// Bare action name with no `Action::` prefix (e.g. `"approve"`): matches any namespace.
+    Any,
+    /// Explicit root `Action::...` prefix: matches only root (no-namespace) actions.
+    Root,
+    /// Explicit namespace segments before `::Action::` (each segment matched independently;
+    /// single `*` never crosses `::` and never matches a root action).
+    Segments(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedActionSpec {
+    ns: ActionNsSpec,
+    base: String,
+    suffix: Option<String>,
+}
+
+/// Parses a Cedar double-quoted string literal at the start of `s`, decoding Cedar escapes
+/// (`\"`, `\\`, `\'`, `\n`, `\r`, `\t`, `\0`, `\xHH`, `\u{HEX}`), and returns `(decoded, rest)`.
+fn parse_cedar_quoted_prefix(s: &str) -> Option<(String, &str)> {
+    let body = s.strip_prefix('"')?;
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &body[idx + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'x' => {
+                        let (_, h1) = chars.next()?;
+                        let (_, h2) = chars.next()?;
+                        let hex = format!("{h1}{h2}");
+                        let byte = u8::from_str_radix(&hex, 16).ok()?;
+                        if byte > 0x7f {
+                            return None;
+                        }
+                        out.push(byte as char);
+                    }
+                    'u' => {
+                        let (_, open) = chars.next()?;
+                        if open != '{' {
+                            return None;
+                        }
+                        let mut hex = String::new();
+                        let mut closed = false;
+                        for (_, hc) in chars.by_ref() {
+                            if hc == '}' {
+                                closed = true;
+                                break;
+                            }
+                            if !hc.is_ascii_hexdigit() || hex.len() >= 6 {
+                                return None;
+                            }
+                            hex.push(hc);
+                        }
+                        if !closed || hex.is_empty() {
+                            return None;
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn parse_ns_segments(ns_part: &str) -> Option<Vec<String>> {
+    if ns_part.is_empty() {
+        return None;
+    }
+    let segs: Vec<String> = ns_part.split("::").map(str::to_string).collect();
+    if segs.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(segs)
+}
+
+fn parse_ns_prefix(prefix: &str) -> Option<ActionNsSpec> {
+    if prefix == "Action" {
+        Some(ActionNsSpec::Root)
+    } else if let Some(ns_part) = prefix.strip_suffix("::Action") {
+        Some(ActionNsSpec::Segments(parse_ns_segments(ns_part)?))
     } else {
-        format!("{}::\"{}\"", sig.namespace.join("::"), sig.action)
+        Some(ActionNsSpec::Segments(parse_ns_segments(prefix)?))
+    }
+}
+
+fn parse_unquoted_base_and_suffix(rest: &str) -> Option<(String, Option<String>)> {
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((act_part, kind_part)) = rest.rsplit_once("::") {
+        if act_part.is_empty() || kind_part.is_empty() {
+            return None;
+        }
+        Some((act_part.to_string(), Some(kind_part.to_string())))
+    } else {
+        Some((rest.to_string(), None))
+    }
+}
+
+fn parse_action_spec(raw: &str) -> Option<ParsedActionSpec> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(qpos) = s.find('"') {
+        let (ns, rest) = if qpos == 0 {
+            (ActionNsSpec::Any, s)
+        } else {
+            let prefix = s[..qpos].strip_suffix("::")?;
+            (parse_ns_prefix(prefix)?, &s[qpos..])
+        };
+        let (base, tail) = parse_cedar_quoted_prefix(rest)?;
+        let suffix = if tail.is_empty() {
+            None
+        } else if let Some(kind) = tail.strip_prefix("::")
+            && !kind.is_empty()
+            && !kind.contains("::")
+        {
+            Some(kind.to_string())
+        } else {
+            return None;
+        };
+        return Some(ParsedActionSpec { ns, base, suffix });
+    }
+
+    if let Some((prefix, rest)) = s.rsplit_once("::Action::") {
+        let segs = parse_ns_segments(prefix)?;
+        let (base, suffix) = parse_unquoted_base_and_suffix(rest)?;
+        Some(ParsedActionSpec {
+            ns: ActionNsSpec::Segments(segs),
+            base,
+            suffix,
+        })
+    } else if let Some(rest) = s.strip_prefix("Action::") {
+        let (base, suffix) = parse_unquoted_base_and_suffix(rest)?;
+        Some(ParsedActionSpec {
+            ns: ActionNsSpec::Root,
+            base,
+            suffix,
+        })
+    } else {
+        let (base, suffix) = parse_unquoted_base_and_suffix(s)?;
+        Some(ParsedActionSpec {
+            ns: ActionNsSpec::Any,
+            base,
+            suffix,
+        })
+    }
+}
+
+fn ns_from_sig_parts(ns: &[String]) -> ActionNsSpec {
+    let trimmed = if ns.last().map(String::as_str) == Some("Action") {
+        &ns[..ns.len() - 1]
+    } else {
+        ns
     };
-    let full_with_kind = format!("{full_action}::{}", sig.kind);
-    spec == full_action || spec == full_with_kind || spec == sig.action
+    if trimmed.is_empty() {
+        ActionNsSpec::Root
+    } else {
+        ActionNsSpec::Segments(trimmed.to_vec())
+    }
+}
+
+fn parsed_action_spec_matches(target: &ParsedActionSpec, spec: &ParsedActionSpec) -> bool {
+    if spec.base.is_empty() || !glob_match(&spec.base, &target.base) {
+        return false;
+    }
+    let ns_ok = match (&target.ns, &spec.ns) {
+        (_, ActionNsSpec::Any) => true,
+        (ActionNsSpec::Root | ActionNsSpec::Any, ActionNsSpec::Root) => true,
+        (ActionNsSpec::Segments(_), ActionNsSpec::Root) => false,
+        (ActionNsSpec::Root | ActionNsSpec::Any, ActionNsSpec::Segments(_)) => false,
+        (ActionNsSpec::Segments(t_segs), ActionNsSpec::Segments(s_segs)) => {
+            t_segs.len() == s_segs.len()
+                && s_segs
+                    .iter()
+                    .zip(t_segs.iter())
+                    .all(|(sp, tp)| glob_match(sp, tp))
+        }
+    };
+    if !ns_ok {
+        return false;
+    }
+    match (target.suffix.as_deref(), spec.suffix.as_deref()) {
+        (_, None) => true,
+        (Some(ts), Some(ss)) => glob_match(ss, ts),
+        (None, Some(_)) => false,
+    }
+}
+
+/// Matches a concrete action or event signature string (`target`) against an action specification
+/// (`spec`), supporting exact names, `Ns::Action::"Act"`, optional outer `::kind` suffixes, and
+/// per-segment `*`-wildcard patterns (e.g. `"orders_*::Action::*"`, `"*::Action::*"`,
+/// `"ns::Action::*"`, `"orders_*::Action::*::response"`).
+pub fn action_spec_matches(target: &str, spec: &str) -> bool {
+    let (Some(env), Some(sp)) = (parse_action_spec(target), parse_action_spec(spec)) else {
+        return false;
+    };
+    parsed_action_spec_matches(&env, &sp)
+}
+
+/// Matches structured `(namespace, action, kind)` event parts directly against a user action
+/// specification (`spec`) without intermediate string re-formatting.
+pub fn action_parts_match_spec(ns: &[String], action: &str, kind: &str, spec: &str) -> bool {
+    let Some(sp) = parse_action_spec(spec) else {
+        return false;
+    };
+    let target = ParsedActionSpec {
+        ns: ns_from_sig_parts(ns),
+        base: action.to_string(),
+        suffix: (!kind.is_empty()).then(|| kind.to_string()),
+    };
+    parsed_action_spec_matches(&target, &sp)
+}
+
+/// 判定事件签名是否匹配动作字符串（支持 `Ns::Action::"Act"`、可选外部 `::kind` 后缀与逐段 `*` 通配模式）。
+pub fn sig_matches_action_spec(sig: &EventSigInfo, spec: &str) -> bool {
+    action_parts_match_spec(&sig.namespace, &sig.action, &sig.kind, spec)
+}
+
+/// Exact structural `(namespace, action_id)` equality between an `EventSigInfo` and a
+/// `CompiledEnvBundle`'s concrete Cedar action UID (used for internal concrete environment joins).
+fn sig_matches_env_action(sig: &EventSigInfo, env_bundle: &CompiledEnvBundle) -> bool {
+    let act = env_bundle.env().action();
+    let ns_str = act.type_name().to_string();
+    let mut parts = ns_str.split("::");
+    let ns_match = sig
+        .namespace
+        .iter()
+        .all(|s| parts.next() == Some(s.as_str()))
+        && parts.next().is_none();
+    ns_match && sig.action == AsRef::<str>::as_ref(act.id())
 }
 
 /// 在单条原始迹上以实际掩码与期望隔离掩码执行双掩码差分检查（缺陷 #3）。
@@ -832,16 +1103,13 @@ fn constrain_current_slot_context_keys(
         return;
     }
     for key in expected_keys {
-        let Some(fv) = cur_slot.fields.get(key) else {
-            continue;
-        };
         for &sig_id in &universe.current_decision_sigs {
             let Some(sig) = universe.signatures.get(sig_id) else {
                 continue;
             };
-            if !sig.fields.contains_key(key) {
+            let Some(fv) = cur_slot.field_var_for_sig(sig, key) else {
                 continue;
-            }
+            };
             let valid_sides: Vec<usize> = sig
                 .side_valid
                 .iter()
@@ -1452,7 +1720,7 @@ fn find_approval_permit_envs<'a>(
     }
     let mut matched = Vec::new();
     for env_b in bundle.envs() {
-        if !sig_matches_action_spec(sig, &env_b.env_summary().action) {
+        if !sig_matches_env_action(sig, env_b) {
             continue;
         }
         let has_permit = bundle.lowered().as_cedar().policies().any(|p| {
@@ -1724,6 +1992,7 @@ fn slot_entity_matches_type(slot_val: &SymVal, expected_ty: &str, em: &mut SmtEm
 
 fn slot_matches_scope_mirrors(
     slot: &SymEventSlot,
+    sig: &EventSigInfo,
     mirror_fields: &[Vec<String>],
     expected_ty: &str,
     em: &mut SmtEmitter,
@@ -1733,12 +2002,8 @@ fn slot_matches_scope_mirrors(
     }
     let mut conds = Vec::with_capacity(mirror_fields.len());
     for path in mirror_fields {
-        if slot.fields.contains_key(path) {
-            conds.push(slot_entity_matches_type(
-                &slot.field_val(path),
-                expected_ty,
-                em,
-            ));
+        if let Some(fv) = slot.field_var_for_sig(sig, path) {
+            conds.push(slot_entity_matches_type(&fv.as_sym_val(), expected_ty, em));
         }
     }
     if conds.is_empty() {
@@ -1779,7 +2044,7 @@ fn bridge_approval_blocks_for_slot(
         let all_sig_envs: Vec<&CompiledEnvBundle> = bundle
             .envs()
             .iter()
-            .filter(|e| sig_matches_action_spec(sig, &e.env_summary().action))
+            .filter(|e| sig_matches_env_action(sig, e))
             .collect();
         let has_captured = env_blocks
             .iter()
@@ -1816,8 +2081,9 @@ fn bridge_approval_blocks_for_slot(
             for (pos, &cand_env) in all_sig_envs.iter().enumerate() {
                 let p_ty = cand_env.env().principal().to_string();
                 let r_ty = cand_env.env().resource().to_string();
-                let pm = slot_matches_scope_mirrors(slot, &mirrors.principal_fields, &p_ty, em);
-                let rm = slot_matches_scope_mirrors(slot, &mirrors.resource_fields, &r_ty, em);
+                let pm =
+                    slot_matches_scope_mirrors(slot, sig, &mirrors.principal_fields, &p_ty, em);
+                let rm = slot_matches_scope_mirrors(slot, sig, &mirrors.resource_fields, &r_ty, em);
                 let ok = smt_and_many(&[&pm, &rm]);
                 let sel_eq = format!("(= {sel} {pos})");
                 sel_ok.push(smt_and_many(&[&sel_eq, &ok]));
@@ -1857,12 +2123,14 @@ fn bridge_approval_blocks_for_slot(
             let ap_bridge = CedarBridge::build(&blk.plan, &blk.index, em);
             let p_ty_match = slot_matches_scope_mirrors(
                 slot,
+                sig,
                 &mirrors.principal_fields,
                 &blk.plan.principal_ty,
                 em,
             );
             let r_ty_match = slot_matches_scope_mirrors(
                 slot,
+                sig,
                 &mirrors.resource_fields,
                 &blk.plan.resource_ty,
                 em,
@@ -1894,35 +2162,31 @@ fn bridge_approval_blocks_for_slot(
             if config.mirror != MirrorMode::Unchecked && bridge_guard != "false" {
                 let mut eqs = Vec::new();
                 for p_path in &mirrors.principal_fields {
-                    if slot.fields.contains_key(p_path) {
+                    if let Some(fv) = slot.field_var_for_sig(sig, p_path) {
                         eqs.push(mirror_eq_expr(
-                            &slot.field_val(p_path),
+                            &fv.as_sym_val(),
                             &ap_bridge.principal,
                             config.mirror,
                         ));
                     }
                 }
                 for r_path in &mirrors.resource_fields {
-                    if slot.fields.contains_key(r_path) {
+                    if let Some(fv) = slot.field_var_for_sig(sig, r_path) {
                         eqs.push(mirror_eq_expr(
-                            &slot.field_val(r_path),
+                            &fv.as_sym_val(),
                             &ap_bridge.resource,
                             config.mirror,
                         ));
                     }
                 }
                 for (pin_path, ctx_path) in &mirrors.context_pins {
-                    if slot.fields.contains_key(pin_path) {
+                    if let Some(fv) = slot.field_var_for_sig(sig, pin_path) {
                         let ap_val = ap_bridge.resolve_context_path(ctx_path);
                         prefer_int2bv_for_symval(&ap_val, em);
                         if let Some(reason) = ap_val.unsupported_reason() {
                             em.note_unsupported(reason.to_string());
                         } else {
-                            eqs.push(mirror_eq_expr(
-                                &slot.field_val(pin_path),
-                                &ap_val,
-                                config.mirror,
-                            ));
+                            eqs.push(mirror_eq_expr(&fv.as_sym_val(), &ap_val, config.mirror));
                         }
                     }
                 }
@@ -2229,7 +2493,7 @@ fn slot_caller_principal_in_trusted_orgs(
     else {
         return "false".to_string();
     };
-    let p_val = slot.field_val(&["callerPrincipal".to_string()]);
+    let p_val = slot.field_val_for_sig(sig, &["callerPrincipal".to_string()]);
     let SymPayload::Entity {
         ty: ty_smt,
         eid: id_smt,
@@ -2385,7 +2649,7 @@ fn slot_is_bound_approval(
             }
         }
         for cp in &spec.critical_params {
-            let hist_v = slot.field_val(cp);
+            let hist_v = slot.field_val_for_sig(sig, cp);
             let cur_v = bridge.resolve_context_path(cp);
             conds.push(sym_dom_eq(&hist_v, &cur_v));
         }
@@ -2398,10 +2662,11 @@ fn slot_is_bound_approval(
 
 fn decode_slot_entity_type_path(
     slot: &SymEventSlot,
+    sig: &EventSigInfo,
     path: &[String],
     extracted: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let fv = slot.fields.get(path)?;
+    let fv = slot.field_var_for_sig(sig, path)?;
     let pres = fv.pres_var == "true"
         || extracted
             .get(&fv.pres_var)
@@ -2519,16 +2784,18 @@ fn decode_and_merge_approval_states<'a>(
         let all_sig_envs: Vec<&CompiledEnvBundle> = bundle
             .envs()
             .iter()
-            .filter(|e| sig_matches_action_spec(sig, &e.env_summary().action))
+            .filter(|e| sig_matches_env_action(sig, e))
             .collect();
         let scope_types_match = |p_ty: &str, r_ty: &str| -> bool {
             let p_ok = mirrors.principal_fields.iter().all(|p| {
-                !slot.fields.contains_key(p)
-                    || decode_slot_entity_type_path(slot, p, extracted).as_deref() == Some(p_ty)
+                slot.field_var_for_sig(sig, p).is_none()
+                    || decode_slot_entity_type_path(slot, sig, p, extracted).as_deref()
+                        == Some(p_ty)
             });
             let r_ok = mirrors.resource_fields.iter().all(|r| {
-                !slot.fields.contains_key(r)
-                    || decode_slot_entity_type_path(slot, r, extracted).as_deref() == Some(r_ty)
+                slot.field_var_for_sig(sig, r).is_none()
+                    || decode_slot_entity_type_path(slot, sig, r, extracted).as_deref()
+                        == Some(r_ty)
             });
             p_ok && r_ok
         };
@@ -2704,16 +2971,20 @@ fn apply_approval_request_overrides(
             ev.namespace() == sig.namespace.as_slice()
                 && ev.action() == sig.action
                 && ev.kind() == sig.kind
-                && slot.fields.keys().all(|path| {
-                    match (
-                        event_logged_field(ev, path),
-                        event_logged_field(baseline, path),
-                    ) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => a.dom_eq(b),
-                        _ => false,
-                    }
-                })
+                && sig
+                    .fields
+                    .keys()
+                    .filter(|path| slot.field_var_for_sig(sig, path).is_some())
+                    .all(|path| {
+                        match (
+                            event_logged_field(ev, path),
+                            event_logged_field(baseline, path),
+                        ) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.dom_eq(b),
+                            _ => false,
+                        }
+                    })
         });
         let Some((_, _, _, action)) = matched else {
             continue;
@@ -4272,9 +4543,10 @@ fn has_other_permitted_action_env(
 ) -> bool {
     bundle.envs().iter().any(|other| {
         !std::ptr::eq(other, env_bundle)
-            && universe.current_decision_sigs.iter().any(|&sid| {
-                sig_matches_action_spec(&universe.signatures[sid], &other.env_summary().action)
-            })
+            && universe
+                .current_decision_sigs
+                .iter()
+                .any(|&sid| sig_matches_env_action(&universe.signatures[sid], other))
             && *other.decision_term(config.decision_mode) != Term::from(false)
     })
 }
@@ -4352,7 +4624,7 @@ fn assert_pinned_input_mirrors(
             let Some(target) = sig_context_pin_target(sig, 0, path) else {
                 continue;
             };
-            let Some(fv) = slot.fields.get(path) else {
+            let Some(fv) = slot.field_var_for_sig(sig, path) else {
                 continue;
             };
             let cv = bridge.resolve_context_path(target);
@@ -4771,11 +5043,12 @@ async fn prepare_quota_hybrid_blocks(
     }
 
     let mut windows = BTreeSet::from([spec.window_secs]);
-    let mut stats = crate::tier::FlatFragmentStats::default();
     for leaf in bundle.executable_leaves() {
-        let _ = crate::tier::analyze_flat_condition(&leaf.condition, &mut stats);
+        let mut stats = crate::tier::FlatFragmentStats::default();
+        if crate::tier::analyze_flat_condition(&leaf.condition, &mut stats) {
+            windows.extend(stats.windows);
+        }
     }
-    windows.extend(stats.windows);
     let buckets = build_age_buckets(&windows, config.clock);
     let compiled_base = CompiledBaseScript::compile(&combined_prefix)?;
 
@@ -5217,7 +5490,7 @@ async fn try_prove_quota_race_free_heterogeneous(
         )));
     }
     if let Some(wf) = &spec.weight_field {
-        if universe.tracked_fields.get(wf) != Some(&TemporalSort::Int) {
+        if !universe.has_tracked_typed_field(wf, TemporalSortTag::Int) {
             return Ok(Err(format!(
                 "quota weight field `{}` is not an integer type",
                 wf.join(".")
@@ -5285,11 +5558,12 @@ async fn try_prove_quota_race_free_heterogeneous(
     let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
 
     let mut windows = BTreeSet::from([spec.window_secs]);
-    let mut stats = crate::tier::FlatFragmentStats::default();
     for leaf in bundle.executable_leaves() {
-        let _ = crate::tier::analyze_flat_condition(&leaf.condition, &mut stats);
+        let mut stats = crate::tier::FlatFragmentStats::default();
+        if crate::tier::analyze_flat_condition(&leaf.condition, &mut stats) {
+            windows.extend(stats.windows);
+        }
     }
-    windows.extend(stats.windows);
     let buckets = build_age_buckets(&windows, config.clock);
 
     let logged_iso_keys: Vec<Vec<String>> = spec
@@ -5426,7 +5700,11 @@ async fn try_prove_quota_race_free_heterogeneous(
         let mut mul_cache: BTreeMap<(usize, String), String> = BTreeMap::new();
         if let Some(wf) = &spec.weight_field {
             for (l, sv) in slots.iter().enumerate() {
-                if let SymPayload::Int { smt: w_l, .. } = &sv.event_slot.field_val(wf).payload {
+                if let SymPayload::Int { smt: w_l, .. } = &sv
+                    .event_slot
+                    .field_val_for_sort(wf, TemporalSortTag::Int)
+                    .payload
+                {
                     let m_l = &sv.mult_var;
                     let p_l = em.declare_const(&format!("qh_prod_{l}"), "Int");
                     em.assert(format!("(=> (= {m_l} 0) (= {p_l} 0))"));
@@ -5489,7 +5767,7 @@ async fn try_prove_quota_race_free_heterogeneous(
                 ));
             }
             Some(wf) => {
-                let cur_w = current_slot.field_val(wf);
+                let cur_w = current_slot.field_val_for_sort(wf, TemporalSortTag::Int);
                 let SymPayload::Int { smt: cur_w_smt, .. } = &cur_w.payload else {
                     return Ok(Err(format!(
                         "current slot weight field `{}` is not an integer type",
@@ -5504,7 +5782,7 @@ async fn try_prove_quota_race_free_heterogeneous(
                 let mut w_terms = Vec::with_capacity(slots.len() + 1);
                 w_terms.push(cur_w_pos);
                 for (l, sv) in slots.iter().enumerate() {
-                    let w_fv = sv.event_slot.field_val(wf);
+                    let w_fv = sv.event_slot.field_val_for_sort(wf, TemporalSortTag::Int);
                     let SymPayload::Int { smt: w_l, .. } = &w_fv.payload else {
                         continue;
                     };
@@ -5897,11 +6175,11 @@ async fn try_prove_quota_single_slot_dominance(
                 format!("(or (< {c_s0} 0) (and {q_match} (< {c_s0} 1)) (< {c_cur} 1))")
             }
             Some(wf) => {
-                let cur_w = cur_slot_a.field_val(wf);
+                let cur_w = cur_slot_a.field_val_for_sort(wf, TemporalSortTag::Int);
                 let SymPayload::Int { smt: cur_w_smt, .. } = &cur_w.payload else {
                     continue;
                 };
-                let s0_w = s0_ref.field_val(wf);
+                let s0_w = s0_ref.field_val_for_sort(wf, TemporalSortTag::Int);
                 let SymPayload::Int { smt: s0_w_smt, .. } = &s0_w.payload else {
                     continue;
                 };
@@ -5971,7 +6249,7 @@ async fn try_prove_quota_single_slot_dominance(
         let cur_w_term = match &spec.weight_field {
             None => "1".to_string(),
             Some(wf) => {
-                let cur_w = cur_slot_b.field_val(wf);
+                let cur_w = cur_slot_b.field_val_for_sort(wf, TemporalSortTag::Int);
                 let SymPayload::Int { smt: cur_w_smt, .. } = &cur_w.payload else {
                     continue;
                 };
@@ -6474,7 +6752,8 @@ async fn run_quota_hybrid_tier2(
                 };
                 mul_cache.insert((creq_idx, w_cl.clone()), prod_for_r.clone());
                 if let Some(wf) = &spec.weight_field
-                    && let SymPayload::Int { smt: w_resp, .. } = &c_resp.field_val(wf).payload
+                    && let SymPayload::Int { smt: w_resp, .. } =
+                        &c_resp.field_val_for_sort(wf, TemporalSortTag::Int).payload
                 {
                     mul_cache.insert((cresp_idx, w_resp.clone()), prod_for_r);
                 }
@@ -6623,9 +6902,9 @@ fn constrain_closed_pair_fields(
         let sk2 = same_partition_key(c_resp, cur, &spec.isolation_keys);
         em.assert(format!("(=> {m_pos} (and {sk1} {sk2}))"));
     }
-    for (path, cur_fv) in &cur.fields {
-        let is_weight = spec.weight_field.as_deref() == Some(path.as_slice());
-        if let Some(req_fv) = c_req.fields.get(path)
+    for (path, tag, cur_fv) in cur.iter_typed_fields() {
+        let is_weight = spec.weight_field.as_deref() == Some(path);
+        if let Some(req_fv) = c_req.field_var_for_sort(path, tag)
             && !is_weight
         {
             let eq = crate::encoder::sym_opt_dom_eq(
@@ -6634,7 +6913,10 @@ fn constrain_closed_pair_fields(
             );
             em.assert(format!("(=> {m_pos} {eq})"));
         }
-        if let (Some(req_fv), Some(resp_fv)) = (c_req.fields.get(path), c_resp.fields.get(path)) {
+        if let (Some(req_fv), Some(resp_fv)) = (
+            c_req.field_var_for_sort(path, tag),
+            c_resp.field_var_for_sort(path, tag),
+        ) {
             let eq = crate::encoder::sym_opt_dom_eq(
                 Some(&resp_fv.as_sym_val()),
                 Some(&req_fv.as_sym_val()),
@@ -6894,7 +7176,7 @@ fn emit_quota_overflow_constraint(
             QuotaProductCache::default()
         }
         Some(wf) => {
-            let cur_w = cur.field_val(wf);
+            let cur_w = cur.field_val_for_sort(wf, TemporalSortTag::Int);
             let ctx_wf = shared_current_decision_weight_context_target(universe, wf)
                 .unwrap_or(wf.as_slice());
             let ctx_w = bridge.resolve_context_path(ctx_wf);
@@ -6923,7 +7205,7 @@ fn emit_quota_overflow_constraint(
                     inf_prev_prod,
                 };
             };
-            let c_w = c_req.field_val(wf);
+            let c_w = c_req.field_val_for_sort(wf, TemporalSortTag::Int);
             let SymPayload::Int { smt: w_cl, .. } = &c_w.payload else {
                 em.note_unsupported(format!(
                     "closing quota weight field `{}` is not an integer type",
@@ -10231,5 +10513,180 @@ mod tests {
             !em.unsupported_reasons.is_empty(),
             "missing attrs[F5::Approver] UUF when schema declares org must call note_unsupported"
         );
+    }
+
+    #[test]
+    fn action_spec_matches_and_sig_matches_namespace_wildcards() {
+        assert!(action_spec_matches(
+            r#"orders_v1::Action::"create_order""#,
+            "orders_*::Action::*"
+        ));
+        assert!(action_spec_matches(
+            r#"orders_v2::Action::"cancel_order""#,
+            "orders_*::Action::*"
+        ));
+        assert!(!action_spec_matches(
+            r#"billing_v1::Action::"create_order""#,
+            "orders_*::Action::*"
+        ));
+        assert!(action_spec_matches(
+            r#"billing_v1::Action::"charge""#,
+            "*::Action::*"
+        ));
+        assert!(action_spec_matches(
+            r#"ns::Action::"read""#,
+            "ns::Action::*"
+        ));
+        assert!(!action_spec_matches(
+            r#"ns_other::Action::"read""#,
+            "ns::Action::*"
+        ));
+        assert!(action_spec_matches(
+            r#"orders_v1::Action::"create_order""#,
+            r#"orders_*::Action::"create_*""#
+        ));
+        assert!(!action_spec_matches(
+            r#"orders_v1::Action::"delete_order""#,
+            r#"orders_*::Action::"create_*""#
+        ));
+        assert!(action_spec_matches(
+            r#"orders_v1::Action::"create_order"::response"#,
+            "orders_*::Action::*::response"
+        ));
+        assert!(!action_spec_matches(
+            r#"orders_v1::Action::"create_order"::request"#,
+            "orders_*::Action::*::response"
+        ));
+        assert!(action_spec_matches(
+            r#"orders_v1::Action::"create_order"::error"#,
+            "orders_*::Action::*::error"
+        ));
+
+        let make_sig = |ns: &[&str], action: &str, kind: &str| EventSigInfo {
+            id: 0,
+            namespace: ns.iter().map(|s| (*s).to_string()).collect(),
+            action: action.to_string(),
+            kind: kind.to_string(),
+            is_decision: kind == "request",
+            fields: BTreeMap::new(),
+            side_valid: vec![true],
+            side_pins: vec![Vec::new()],
+            dynamic_any_fields: BTreeSet::new(),
+            side_required_fields: BTreeMap::new(),
+            side_field_sorts: BTreeMap::new(),
+        };
+
+        let ord_resp = make_sig(&["orders_api", "Action"], "submit", "response");
+        let ord_err = make_sig(&["orders_api", "Action"], "submit", "error");
+        let bill_resp = make_sig(&["billing_api", "Action"], "charge", "response");
+
+        assert!(sig_matches_action_spec(&ord_resp, "orders_*::Action::*"));
+        assert!(sig_matches_action_spec(&ord_err, "orders_*::Action::*"));
+        assert!(!sig_matches_action_spec(&bill_resp, "orders_*::Action::*"));
+        assert!(sig_matches_action_spec(
+            &ord_resp,
+            "orders_*::Action::*::response"
+        ));
+        assert!(!sig_matches_action_spec(
+            &ord_err,
+            "orders_*::Action::*::response"
+        ));
+        assert!(sig_matches_action_spec(
+            &ord_err,
+            "orders_*::Action::*::error"
+        ));
+        assert!(sig_matches_action_spec(&bill_resp, "*::Action::*"));
+        assert!(sig_matches_action_spec(
+            &bill_resp,
+            "billing_api::Action::*"
+        ));
+        assert!(!sig_matches_action_spec(
+            &ord_resp,
+            "billing_api::Action::*"
+        ));
+
+        // Counterexample 1: wildcard `*` branch runs before literal equality, so `orders_*::Action::*`
+        // matches literal action ID `*a`.
+        assert!(glob_match("*", "*a"));
+        assert!(action_spec_matches(
+            r#"orders_v1::Action::"*a""#,
+            "orders_*::Action::*"
+        ));
+        let star_id_sig = make_sig(&["orders_v1", "Action"], "*a", "request");
+        assert!(sig_matches_action_spec(&star_id_sig, "orders_*::Action::*"));
+
+        // Counterexample 2: root `Action::"approve"` matches only root actions, never `X::Action::"approve"`,
+        // `*::Action::*` never matches root actions, and single `*` never crosses `::`.
+        assert!(action_spec_matches(
+            r#"Action::"approve""#,
+            r#"Action::"approve""#
+        ));
+        assert!(!action_spec_matches(
+            r#"X::Action::"approve""#,
+            r#"Action::"approve""#
+        ));
+        assert!(!action_spec_matches(r#"Action::"approve""#, "*::Action::*"));
+        assert!(!action_spec_matches(
+            r#"A::B::Action::"approve""#,
+            "*::Action::*"
+        ));
+        assert!(action_spec_matches(
+            r#"A::B::Action::"approve""#,
+            "*::*::Action::*"
+        ));
+        let root_approve = make_sig(&["Action"], "approve", "request");
+        let ns_approve = make_sig(&["X", "Action"], "approve", "request");
+        let nested_approve = make_sig(&["A", "B", "Action"], "approve", "request");
+        assert!(sig_matches_action_spec(
+            &root_approve,
+            r#"Action::"approve""#
+        ));
+        assert!(!sig_matches_action_spec(
+            &ns_approve,
+            r#"Action::"approve""#
+        ));
+        assert!(!sig_matches_action_spec(&root_approve, "*::Action::*"));
+        assert!(!sig_matches_action_spec(&nested_approve, "*::Action::*"));
+        assert!(sig_matches_action_spec(&nested_approve, "*::*::Action::*"));
+
+        // Counterexample 3: quoted literal `X::Action::"approve::error"` (kind=request) and
+        // external suffix `X::Action::"approve"::error` (kind=error) are strictly disjoint.
+        assert!(!action_spec_matches(
+            r#"X::Action::"approve::error""#,
+            r#"X::Action::"approve"::error"#
+        ));
+        assert!(!action_spec_matches(
+            r#"X::Action::"approve"::error"#,
+            r#"X::Action::"approve::error""#
+        ));
+        let lit_err_req = make_sig(&["X", "Action"], "approve::error", "request");
+        let kind_err_sig = make_sig(&["X", "Action"], "approve", "error");
+        assert!(sig_matches_action_spec(
+            &lit_err_req,
+            r#"X::Action::"approve::error""#
+        ));
+        assert!(!sig_matches_action_spec(
+            &lit_err_req,
+            r#"X::Action::"approve"::error"#
+        ));
+        assert!(sig_matches_action_spec(
+            &kind_err_sig,
+            r#"X::Action::"approve"::error"#
+        ));
+        assert!(!sig_matches_action_spec(
+            &kind_err_sig,
+            r#"X::Action::"approve::error""#
+        ));
+
+        // Cedar escape decoding inside quoted action IDs.
+        let escaped_sig = make_sig(&["X", "Action"], "a\"b\\c", "request");
+        assert!(sig_matches_action_spec(
+            &escaped_sig,
+            r#"X::Action::"a\"b\\c""#
+        ));
+        assert!(action_spec_matches(
+            r#"X::Action::"a\"b\\c"::request"#,
+            r#"X::Action::"a\"b\\c"::request"#
+        ));
     }
 }

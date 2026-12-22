@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use cedar_policy::{Effect, Policy, PolicySet, RequestEnv, Schema};
 use cedar_policy_core::ast::{
-    EntityReference, ExprKind, Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
+    ActionConstraint, EntityReference, EntityType, EntityUID, ExprKind, Policy as CorePolicy,
+    PrincipalOrResourceConstraint, Var,
 };
+use cedar_policy_core::validator::ValidatorSchema;
 use cedar_policy_symcc::{
     Asserts, CompiledPolicy, CompiledPolicySet, CompiledSchema, SymEnv, always_allows_asserts,
     always_denies_asserts, never_errors_asserts, never_matches_asserts,
@@ -30,6 +32,8 @@ pub struct CompiledRule {
     pub policy_id: String,
     pub effect: Effect,
     pub compiled: CompiledPolicy,
+    /// 该规则的匹配布尔项 $[t_r = \mathsf{True}]$（已折叠空实体标签）。
+    pub match_term: Term,
     /// 该规则的错误项 $[t_r = \mathsf{Err}]$；永不报错时折叠为 `Term::from(false)`。
     pub error_term: Term,
     /// `error_term` 未静态折叠为 `false` 时为 `true`。
@@ -41,6 +45,8 @@ pub struct CompiledRule {
 pub struct CompiledEnvBundle {
     env: RequestEnv,
     env_summary: RequestEnvSummary,
+    has_decision_sig: bool,
+    all_policy_ids: Arc<BTreeSet<String>>,
     symenv: SymEnv,
     compiled_pset: CompiledPolicySet,
     compiled_rules: Vec<CompiledRule>,
@@ -57,6 +63,11 @@ impl CompiledEnvBundle {
 
     pub fn env_summary(&self) -> &RequestEnvSummary {
         &self.env_summary
+    }
+
+    /// Returns whether this `RequestEnv` has at least one reachable decision event signature.
+    pub fn has_decision_sig(&self) -> bool {
+        self.has_decision_sig
     }
 
     /// 经由单点 `CompiledSchema::sym_env` 构造的共享 `SymEnv`。
@@ -108,15 +119,18 @@ impl CompiledEnvBundle {
     }
 
     /// 提取指定规则的匹配布尔项 $M_r = [t_r = \mathsf{True}]$（兼容 `permit` 与 `forbid`）。
+    /// 对因作用域不匹配而在本环境静态剪枝的已知策略返回 `Some(Term::from(false))`。
     pub fn rule_match_term(&self, policy_id: &str) -> Option<Term> {
-        let rule = self
+        if let Some(rule) = self
             .compiled_rules
             .iter()
-            .find(|r| r.policy_id == policy_id)?;
-        Some(zero_entity_tags_term(
-            &extract_rule_match_term(&rule.compiled),
-            &self.symenv,
-        ))
+            .find(|r| r.policy_id == policy_id)
+        {
+            return Some(rule.match_term.clone());
+        }
+        self.all_policy_ids
+            .contains(policy_id)
+            .then(|| Term::from(false))
     }
 }
 
@@ -288,27 +302,67 @@ impl CompiledDogwoodBundle {
         sorted_policies
             .sort_by(|a, b| AsRef::<str>::as_ref(a.id()).cmp(AsRef::<str>::as_ref(b.id())));
 
+        let all_policy_ids: Arc<BTreeSet<String>> =
+            Arc::new(sorted_policies.iter().map(|p| p.id().to_string()).collect());
+        let decision_sig_keys: BTreeSet<(Vec<String>, String)> = lowered
+            .event_signatures()
+            .filter(|sig| sig.is_decision())
+            .map(|sig| (sig.namespace().to_vec(), sig.action().to_string()))
+            .collect();
+        let vs: &ValidatorSchema = aug_schema.as_ref();
+
         let mut envs = Vec::with_capacity(req_envs.len());
         for env in req_envs {
+            let env_ns: Vec<String> = env
+                .action()
+                .type_name()
+                .to_string()
+                .split("::")
+                .map(str::to_string)
+                .collect();
+            let env_act = AsRef::<str>::as_ref(env.action().id()).to_string();
+            let has_decision_sig = decision_sig_keys.contains(&(env_ns, env_act));
+
             let symenv = compiled_schema.sym_env(&env)?;
             let tag_key_uufs = collect_tag_key_uufs(&symenv);
             let mut tag_memo = BTreeMap::new();
+
+            let applicable_policies: Vec<&Policy> = sorted_policies
+                .iter()
+                .copied()
+                .filter(|policy| policy_matches_request_env(vs, &env, policy.as_ref()))
+                .collect();
+            let mut env_pset = PolicySet::new();
+            for policy in &applicable_policies {
+                env_pset.add((*policy).clone()).map_err(|e| {
+                    Error::DogwoodFrontend(format!(
+                        "failed to add policy `{}` to filtered policy set: {e}",
+                        policy.id()
+                    ))
+                })?;
+            }
             let compiled_pset = CompiledPolicySet::compile_with_custom_symenv(
-                cedar_pset,
+                &env_pset,
                 &env,
                 aug_schema,
                 symenv.clone(),
             )?;
 
-            let mut compiled_rules = Vec::with_capacity(sorted_policies.len());
+            let mut compiled_rules = Vec::with_capacity(applicable_policies.len());
             let mut cedar_error_term = Term::from(false);
-            for policy in &sorted_policies {
+            for policy in &applicable_policies {
                 let cp = CompiledPolicy::compile_with_custom_symenv(
                     policy,
                     &env,
                     aug_schema,
                     symenv.clone(),
                 )?;
+                let raw_match_term = extract_rule_match_term(&cp);
+                let match_term = if tag_key_uufs.is_empty() {
+                    raw_match_term
+                } else {
+                    zero_entity_tags_inner(&raw_match_term, &tag_key_uufs, &mut tag_memo)
+                };
                 let raw_error_term = extract_rule_error_term(&cp);
                 let error_term = if tag_key_uufs.is_empty() {
                     raw_error_term
@@ -321,6 +375,7 @@ impl CompiledDogwoodBundle {
                     policy_id: policy.id().to_string(),
                     effect: policy.effect(),
                     compiled: cp,
+                    match_term,
                     error_term,
                     can_error_statically,
                 });
@@ -342,6 +397,8 @@ impl CompiledDogwoodBundle {
 
             envs.push(CompiledEnvBundle {
                 env_summary: RequestEnvSummary::from(&env),
+                has_decision_sig,
+                all_policy_ids: Arc::clone(&all_policy_ids),
                 env,
                 symenv,
                 compiled_pset,
@@ -368,9 +425,9 @@ impl CompiledDogwoodBundle {
         self.source_context.as_ref()
     }
 
-    /// 检查给定 `RequestEnv` 在事件签名表中是否存在可达决策事件。
+    /// 检查给定 `RequestEnv` 在事件签名表中是否存在可达决策事件（O(1) 预计算查询）。
     pub fn env_has_decision_sig(&self, env_bundle: &CompiledEnvBundle) -> bool {
-        crate::encoder::EventUniverse::build(&[self], env_bundle.env()).has_decision_sig()
+        env_bundle.has_decision_sig()
     }
 
     pub fn lowered(&self) -> &LoweredPolicySet {
@@ -434,15 +491,27 @@ impl CompiledDogwoodBundle {
         )?)
     }
 
-    /// 使用缓存 `SymEnv` 编译任意辅助策略集（供验证器与分层抽象复用）。
+    /// 使用缓存 `SymEnv` 编译任意辅助策略集（供验证器与分层抽象复用，按作用域剪枝无关规则）。
     pub fn compile_pset_in_env(
         &self,
         pset: &PolicySet,
         env: &RequestEnv,
     ) -> Result<CompiledPolicySet> {
         let symenv = self.sym_env(env)?;
+        let vs: &ValidatorSchema = self.compiled_schema.schema().as_ref();
+        let mut filtered = PolicySet::new();
+        for policy in pset.policies() {
+            if policy_matches_request_env(vs, env, policy.as_ref()) {
+                filtered.add(policy.clone()).map_err(|e| {
+                    Error::DogwoodFrontend(format!(
+                        "failed to add policy `{}` to filtered policy set: {e}",
+                        policy.id()
+                    ))
+                })?;
+            }
+        }
         Ok(CompiledPolicySet::compile_with_custom_symenv(
-            pset,
+            &filtered,
             env,
             self.compiled_schema.schema(),
             symenv,
@@ -451,6 +520,10 @@ impl CompiledDogwoodBundle {
 
     /// 编译辅助单规则并提取其匹配布尔项 $M_r$（供分层抽象预编译格节点与静态分解复用）。
     pub fn compile_policy_match_term(&self, policy: &Policy, env: &RequestEnv) -> Result<Term> {
+        let vs: &ValidatorSchema = self.compiled_schema.schema().as_ref();
+        if !policy_matches_request_env(vs, env, policy.as_ref()) {
+            return Ok(Term::from(false));
+        }
         let symenv = self.sym_env(env)?;
         let cp = CompiledPolicy::compile_with_custom_symenv(
             policy,
@@ -505,6 +578,62 @@ impl CompiledDogwoodBundle {
         }
         Ok(term_factory::and(raw_allow, term_factory::not(err_term)))
     }
+}
+
+fn action_uid_in_schema(schema: &ValidatorSchema, a_uid: &EntityUID, target: &EntityUID) -> bool {
+    a_uid == target
+        || schema
+            .get_action_id(target)
+            .is_some_and(|act| act.descendants().any(|d| d == a_uid))
+}
+
+fn action_constraint_matches_env(
+    schema: &ValidatorSchema,
+    a_uid: &EntityUID,
+    constraint: &ActionConstraint,
+) -> bool {
+    match constraint {
+        ActionConstraint::Any => true,
+        ActionConstraint::Eq(u) => u.as_ref() == a_uid,
+        ActionConstraint::In(uids) => uids
+            .iter()
+            .any(|u| action_uid_in_schema(schema, a_uid, u.as_ref())),
+    }
+}
+
+fn entity_constraint_matches_env_conservative(
+    target_ty: &EntityType,
+    constraint: &PrincipalOrResourceConstraint,
+) -> bool {
+    match constraint {
+        PrincipalOrResourceConstraint::Is(ety) | PrincipalOrResourceConstraint::IsIn(ety, _) => {
+            ety.as_ref() == target_ty
+        }
+        PrincipalOrResourceConstraint::Eq(EntityReference::EUID(euid)) => {
+            euid.entity_type() == target_ty
+        }
+        PrincipalOrResourceConstraint::Any
+        | PrincipalOrResourceConstraint::In(_)
+        | PrincipalOrResourceConstraint::Eq(EntityReference::Slot(_)) => true,
+    }
+}
+
+/// Conservatively checks whether a Cedar policy's scope constraints can match `env`.
+/// Returning `false` guarantees the policy evaluates to `false` without errors on `env`.
+pub(crate) fn policy_matches_request_env(
+    schema: &ValidatorSchema,
+    env: &RequestEnv,
+    policy: &CorePolicy,
+) -> bool {
+    action_constraint_matches_env(schema, env.action().as_ref(), policy.action_constraint())
+        && entity_constraint_matches_env_conservative(
+            env.principal().as_ref(),
+            policy.principal_constraint().as_inner(),
+        )
+        && entity_constraint_matches_env_conservative(
+            env.resource().as_ref(),
+            policy.resource_constraint().as_inner(),
+        )
 }
 
 /// 收集 `symenv` 中全部 Cedar v4 实体标签键集合 UUF（`tagKeys[Ety]`）。

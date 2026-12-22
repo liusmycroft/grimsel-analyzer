@@ -2910,8 +2910,9 @@ pub(crate) fn materialize_bapa_to_events(
                             .and_then(|v| usize::try_from(v).ok())
                     });
                     if let Some(csid) = cur_sig_id
+                        && let Some(csig) = universe.signatures.get(csid)
                         && let Some(ckpath) = meta.plan.key_field_by_sig.get(&csid)
-                        && let Some(fv) = meta.current_slot.fields.get(ckpath)
+                        && let Some(fv) = meta.current_slot.field_var_for_sig(csig, ckpath)
                         && extracted
                             .get(&fv.pres_var)
                             .is_some_and(|s| s.trim() == "true")
@@ -2945,7 +2946,7 @@ pub(crate) fn materialize_bapa_to_events(
                 let mut logged: BTreeMap<String, Value> = BTreeMap::new();
                 let tpl_opt = meta.template_slots.get(&(bc.sig_idx, bc.non_key_pred_bits));
                 if let Some(tpl) = tpl_opt {
-                    for (path, fv) in &tpl.fields {
+                    for (path, _, fv) in tpl.iter_typed_fields() {
                         let pres = extracted
                             .get(&fv.pres_var)
                             .is_some_and(|s| s.trim() == "true");
@@ -3003,11 +3004,12 @@ pub(crate) fn materialize_bapa_to_events(
                 // （`side_event_ok = false`），绝不强行回填以免破坏模型一致性。
                 let tracked_pin_absent = tpl_opt.is_some_and(|tpl| {
                     sig.side_pins.iter().flatten().any(|p| {
-                        tpl.fields.get(p.field_path()).is_some_and(|fv| {
-                            extracted
-                                .get(&fv.pres_var)
-                                .is_none_or(|s| s.trim() != "true")
-                        })
+                        tpl.field_var_for_sig(sig, p.field_path())
+                            .is_some_and(|fv| {
+                                extracted
+                                    .get(&fv.pres_var)
+                                    .is_none_or(|s| s.trim() != "true")
+                            })
                     })
                 });
                 if !tracked_pin_absent {
@@ -3019,7 +3021,9 @@ pub(crate) fn materialize_bapa_to_events(
                             {
                                 continue;
                             }
-                            if tpl_opt.is_some_and(|tpl| tpl.fields.contains_key(ppath)) {
+                            if tpl_opt
+                                .is_some_and(|tpl| tpl.field_var_for_sig(sig, ppath).is_some())
+                            {
                                 continue;
                             }
                             if lookup_nested_path(&logged, ppath).is_some() {
@@ -3038,7 +3042,7 @@ pub(crate) fn materialize_bapa_to_events(
                 let field_explicitly_absent = |path: &Vec<String>| -> bool {
                     (!bc.has_key_field && key_path.is_some_and(|kp| kp == path))
                         || tpl_opt.is_some_and(|tpl| {
-                            tpl.fields.get(path).is_some_and(|fv| {
+                            tpl.field_var_for_sig(sig, path).is_some_and(|fv| {
                                 fv.pres_var == "false"
                                     || extracted
                                         .get(&fv.pres_var)
@@ -3055,7 +3059,7 @@ pub(crate) fn materialize_bapa_to_events(
                     ] {
                         if !is_absent
                             && !logged.contains_key(field_name)
-                            && tpl_opt.is_none_or(|tpl| !tpl.fields.contains_key(fpath))
+                            && tpl_opt.is_none_or(|tpl| tpl.field_var_for_sig(sig, fpath).is_none())
                             && sig.fields.contains_key(fpath)
                             && sig_field_uses_default_scope_mirror(sig, field_name)
                             && let Some(val) =
@@ -5022,7 +5026,7 @@ pub(crate) fn build_event_from_slot_with_hist_cedar(
         .ok_or_else(|| Error::Serialization(format!("invalid event signature index {sig_id}")))?;
 
     let mut logged: BTreeMap<String, Value> = BTreeMap::new();
-    for (path, fv) in &slot.fields {
+    for (path, _, fv) in slot.iter_typed_fields() {
         let pres = extracted
             .get(&fv.pres_var)
             .map(|s| s.trim() == "true")
@@ -5036,13 +5040,13 @@ pub(crate) fn build_event_from_slot_with_hist_cedar(
     }
     let cp_path = vec!["callerPrincipal".to_string()];
     let cr_path = vec!["callerResource".to_string()];
-    let cp_explicitly_absent = slot.fields.get(&cp_path).is_some_and(|fv| {
+    let cp_explicitly_absent = slot.field_var_for_sig(sig, &cp_path).is_some_and(|fv| {
         fv.pres_var == "false"
             || extracted
                 .get(&fv.pres_var)
                 .is_some_and(|s| s.trim() == "false")
     });
-    let cr_explicitly_absent = slot.fields.get(&cr_path).is_some_and(|fv| {
+    let cr_explicitly_absent = slot.field_var_for_sig(sig, &cr_path).is_some_and(|fv| {
         fv.pres_var == "false"
             || extracted
                 .get(&fv.pres_var)
@@ -7267,6 +7271,7 @@ mod tests {
                         sig_var: call_sig.id.to_string(),
                         fixed_sig: Some(call_sig.id),
                         fields: BTreeMap::new(),
+                        typed_fields: BTreeMap::new(),
                     },
                 },
                 crate::encoder::tier3::Tier3SlotVars {
@@ -7276,6 +7281,7 @@ mod tests {
                         sig_var: transfer_sig.id.to_string(),
                         fixed_sig: Some(transfer_sig.id),
                         fields: BTreeMap::new(),
+                        typed_fields: BTreeMap::new(),
                     },
                 },
             ],

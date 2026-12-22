@@ -68,7 +68,7 @@ use crate::solver::{
 use crate::tier::{
     CheckOutcome, ComparisonKind, ComparisonReport, CustomEnvQuery, DecidableFragment,
     EnvComparisonOutcome, EnvQueryMode, ProofScope, TierCertificate, TierLevel,
-    classify_bundle_for_query, classify_bundles_pair_for_query, localized_monitor_leaves,
+    classify_bundle_for_env_query, classify_bundles_pair_for_env_query, localized_monitor_leaves,
 };
 use crate::witness::{
     DecisionKind, DecodedCedarState, DeploymentSchedule, MaterializedTrace, ProviderArgPath,
@@ -1369,7 +1369,7 @@ fn dual_terminal_event_ok(
             ] {
                 let field_path = vec![field_name.to_string()];
                 if dual_sig_globally_mirrors_scope_field(sig, &field_path)
-                    && let Some(fv) = slot.fields.get(&field_path)
+                    && let Some(fv) = slot.field_var_for_sig(sig, &field_path)
                 {
                     let fsv = fv.as_sym_val();
                     let l_eq = mirror_eq_expr(&fsv, l_scope, mirror);
@@ -1492,36 +1492,62 @@ fn collect_contract_relevant_sigs(
     )
 }
 
-fn path_has_consistent_scalar_sort(universe: &EventUniverse, path: &[String]) -> bool {
-    let mut disc: Option<std::mem::Discriminant<TemporalSort>> = None;
-    let mut found = false;
-    for sig in &universe.signatures {
+fn resolve_consistent_sort_for_sigs(
+    universe: &EventUniverse,
+    path: &[String],
+    sig_ids: &[usize],
+    require_all: bool,
+) -> Option<TemporalSort> {
+    let mut chosen: Option<TemporalSort> = None;
+    for &sid in sig_ids {
+        let sig = universe.signatures.get(sid)?;
         if sig.dynamic_any_fields.contains(path) {
-            return false;
+            return None;
         }
+        let mut sig_sort: Option<TemporalSort> = None;
         if let Some((sort, _)) = sig.fields.get(path) {
-            found = true;
-            let d = std::mem::discriminant(sort);
-            if let Some(prev) = disc
-                && prev != d
-            {
-                return false;
-            }
-            disc = Some(d);
+            sig_sort = Some(sort.clone());
         }
         for side_map in sig.side_field_sorts.values() {
             if let Some(ss) = side_map.get(path) {
-                let d = std::mem::discriminant(ss);
-                if let Some(prev) = disc
-                    && prev != d
-                {
-                    return false;
+                match &mut sig_sort {
+                    Some(prev) if prev.tag() != ss.tag() => return None,
+                    Some(TemporalSort::Entity { allowed_types: a }) => {
+                        if let TemporalSort::Entity { allowed_types: b } = ss {
+                            for ty in b {
+                                if !a.contains(ty) {
+                                    a.push(ty.clone());
+                                }
+                            }
+                            a.sort();
+                        }
+                    }
+                    None => sig_sort = Some(ss.clone()),
+                    Some(_) => {}
                 }
-                disc = Some(d);
             }
         }
+        match sig_sort {
+            None if require_all => return None,
+            None => continue,
+            Some(s) => match &mut chosen {
+                None => chosen = Some(s),
+                Some(prev) if prev.tag() != s.tag() => return None,
+                Some(TemporalSort::Entity { allowed_types: a }) => {
+                    if let TemporalSort::Entity { allowed_types: b } = s {
+                        for ty in b {
+                            if !a.contains(&ty) {
+                                a.push(ty);
+                            }
+                        }
+                        a.sort();
+                    }
+                }
+                Some(_) => {}
+            },
+        }
     }
-    found
+    chosen
 }
 
 fn build_universe_for_config(
@@ -1542,17 +1568,8 @@ fn build_universe_for_config(
         let pick_rk = |require_all: bool| -> Option<Vec<String>> {
             CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw| {
                 let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
-                if !path_has_consistent_scalar_sort(&base, &owned) {
-                    return None;
-                }
-                if require_all {
-                    let all_have = relevant_sigs
-                        .iter()
-                        .all(|&sid| base.signatures[sid].fields.contains_key(&owned));
-                    all_have.then_some(owned)
-                } else {
-                    Some(owned)
-                }
+                resolve_consistent_sort_for_sigs(&base, &owned, &relevant_sigs, require_all)
+                    .map(|_| owned)
             })
         };
         if let Some(rk) = pick_rk(true).or_else(|| pick_rk(false)) {
@@ -1562,16 +1579,24 @@ fn build_universe_for_config(
         if contract.require_response_after_allowed_request {
             for &ra in &req_sigs {
                 let sa = &base.signatures[ra];
-                let has_resp = resp_sigs.iter().any(|&rb| {
-                    let sb = &base.signatures[rb];
-                    sa.namespace == sb.namespace && sa.action == sb.action
-                });
-                if !has_resp {
+                let matching_resps: Vec<usize> = resp_sigs
+                    .iter()
+                    .copied()
+                    .filter(|&rb| {
+                        let sb = &base.signatures[rb];
+                        sa.namespace == sb.namespace && sa.action == sb.action
+                    })
+                    .collect();
+                if matching_resps.is_empty() {
                     continue;
                 }
+                let mut pair_sigs = Vec::with_capacity(1 + matching_resps.len());
+                pair_sigs.push(ra);
+                pair_sigs.extend(matching_resps);
                 for path in sa.fields.keys() {
                     if path.first().map(String::as_str) == Some("input")
-                        && path_has_consistent_scalar_sort(&base, path)
+                        && resolve_consistent_sort_for_sigs(&base, path, &pair_sigs, false)
+                            .is_some()
                     {
                         extra.insert(path.clone());
                     }
@@ -1587,27 +1612,21 @@ fn build_universe_for_config(
     EventUniverse::build_with_extra_fields(bundles, req_env, &extra_vec)
 }
 
-fn find_tracked_req_key_field<'a>(
-    universe: &'a EventUniverse,
+fn find_tracked_req_key_field(
+    universe: &EventUniverse,
     relevant_sigs: &[usize],
-) -> Option<(Vec<String>, &'a TemporalSort)> {
-    let all_relevant_declare = |path: &[String]| -> bool {
-        relevant_sigs
-            .iter()
-            .all(|&sid| universe.signatures[sid].fields.contains_key(path))
+) -> Option<(Vec<String>, TemporalSort)> {
+    let pick = |require_all: bool| -> Option<(Vec<String>, TemporalSort)> {
+        CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw_path| {
+            let owned: Vec<String> = raw_path.iter().map(|s| (*s).to_string()).collect();
+            let sort =
+                resolve_consistent_sort_for_sigs(universe, &owned, relevant_sigs, require_all)?;
+            universe
+                .has_tracked_typed_field(&owned, sort.tag())
+                .then_some((owned, sort))
+        })
     };
-    if let Some(found) = CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw_path| {
-        let owned: Vec<String> = raw_path.iter().map(|s| (*s).to_string()).collect();
-        let sort = universe.tracked_fields.get(&owned)?;
-        all_relevant_declare(&owned).then_some((owned, sort))
-    }) {
-        return Some(found);
-    }
-    CANDIDATE_REQ_KEY_PATHS.iter().find_map(|raw_path| {
-        let owned: Vec<String> = raw_path.iter().map(|s| (*s).to_string()).collect();
-        let sort = universe.tracked_fields.get(&owned)?;
-        Some((owned, sort))
-    })
+    pick(true).or_else(|| pick(false))
 }
 
 fn emit_guarded_assert(em: &mut SmtEmitter, antecedent: &str, consequent: &str) {
@@ -1660,7 +1679,7 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
         em.note_unsupported("platform_contract: no tracked request-key field in event universe");
         return;
     };
-    if let TemporalSort::Entity { allowed_types } = rk_sort
+    if let TemporalSort::Entity { allowed_types } = &rk_sort
         && allowed_types.len() != 1
     {
         em.note_unsupported(format!(
@@ -1669,7 +1688,7 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
         ));
         return;
     }
-    let req_key_sort = match rk_sort {
+    let req_key_sort = match &rk_sort {
         TemporalSort::Int | TemporalSort::Decimal => "Int",
         TemporalSort::Bool => "Bool",
         TemporalSort::String | TemporalSort::Entity { .. } => "String",
@@ -1699,6 +1718,18 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
                 ));
                 return;
             }
+            Some((sig_sort, _)) if sig_sort.tag() != rk_sort.tag() => {
+                em.note_unsupported(format!(
+                    "platform_contract: signature {}::{}::{} has incompatible request-key sort ({:?}) for `{}` (expected {:?})",
+                    sig.namespace.join("::"),
+                    sig.action,
+                    sig.kind,
+                    sig_sort,
+                    rk_path.join("."),
+                    rk_sort
+                ));
+                return;
+            }
             Some((_, required)) if rk_is_spliced_io && !*required => {
                 em.note_unsupported(format!(
                     "platform_contract: optional request-key field `{}` on {}::{}::{} can be absent",
@@ -1713,11 +1744,11 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
         }
     }
 
-    let input_paths: Vec<Vec<String>> = universe
-        .tracked_fields
-        .keys()
-        .filter(|p| p.first().map(String::as_str) == Some("input"))
-        .cloned()
+    let input_typed_paths: Vec<(Vec<String>, crate::encoder::TemporalSortTag)> = universe
+        .iter_tracked_typed_fields()
+        .into_iter()
+        .filter(|((p, _), _)| p.first().map(String::as_str) == Some("input"))
+        .map(|((p, tag), _)| (p, tag))
         .collect();
 
     let mut step_vars = Vec::with_capacity(meta.slots.len());
@@ -1752,10 +1783,11 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
 
         let req_key = em.declare_const(&format!("plat_rk_{j}"), req_key_sort);
         if active_role != "false" {
-            let Some(fv) = sv.event_slot.fields.get(&rk_path) else {
+            let Some(fv) = sv.event_slot.field_var_for_sort(&rk_path, rk_sort.tag()) else {
                 em.note_unsupported(format!(
-                    "platform_contract: slot {j} missing tracked request-key field `{}`",
-                    rk_path.join(".")
+                    "platform_contract: slot {j} missing tracked request-key field `{}` with sort {:?}",
+                    rk_path.join("."),
+                    rk_sort
                 ));
                 return;
             };
@@ -1814,20 +1846,31 @@ pub(crate) fn emit_tier3_platform_contract_axioms(
                     err_sa_pairs.push((i, smt_or_many(&esa_refs)));
                 }
 
-                for ip in &input_paths {
-                    let (Some(fvi), Some(fvj)) =
-                        (prev.event_slot.fields.get(ip), sv.event_slot.fields.get(ip))
-                    else {
+                for (ip, sort_tag) in &input_typed_paths {
+                    let (Some(fvi), Some(fvj)) = (
+                        prev.event_slot.field_var_for_sort(ip, *sort_tag),
+                        sv.event_slot.field_var_for_sort(ip, *sort_tag),
+                    ) else {
                         continue;
                     };
                     let decl_i_parts: Vec<String> = req_sigs
                         .iter()
-                        .filter(|&&id| universe.signatures[id].fields.contains_key(ip))
+                        .filter(|&&id| {
+                            universe.signatures[id]
+                                .fields
+                                .get(ip)
+                                .is_some_and(|(s, _)| s.tag() == *sort_tag)
+                        })
                         .map(|&id| prev.event_slot.matches_sig(id))
                         .collect();
                     let decl_j_parts: Vec<String> = resp_sigs
                         .iter()
-                        .filter(|&&id| universe.signatures[id].fields.contains_key(ip))
+                        .filter(|&&id| {
+                            universe.signatures[id]
+                                .fields
+                                .get(ip)
+                                .is_some_and(|(s, _)| s.tag() == *sort_tag)
+                        })
                         .map(|&id| sv.event_slot.matches_sig(id))
                         .collect();
                     let di_refs: Vec<&str> = decl_i_parts.iter().map(String::as_str).collect();
@@ -2189,8 +2232,6 @@ fn build_single_slot_allowed_terms(
             continue;
         };
         let slot = &sv.event_slot;
-        let cp_fv = slot.fields.get(&cp_path);
-        let cr_fv = slot.fields.get(&cr_path);
         let mut sig_disj: Vec<String> = Vec::new();
 
         for &sig_id in &req_sigs {
@@ -2241,7 +2282,7 @@ fn build_single_slot_allowed_terms(
                     for pin in pins {
                         let fpath = pin.field_path();
                         pinned_fields.insert(fpath);
-                        let Some(fv) = slot.fields.get(fpath) else {
+                        let Some(fv) = slot.field_var_for_sig(sig, fpath) else {
                             continue;
                         };
                         conds.push(fv.pres_var.clone());
@@ -2284,6 +2325,8 @@ fn build_single_slot_allowed_terms(
                         }
                     }
 
+                    let cp_fv = slot.field_var_for_sig(sig, &cp_path);
+                    let cr_fv = slot.field_var_for_sig(sig, &cr_path);
                     for (scope_path, scope_fv, scope_ty, scope_val) in [
                         (&cp_path, cp_fv, &plan.principal_ty, &req_bridge.principal),
                         (&cr_path, cr_fv, &plan.resource_ty, &req_bridge.resource),
@@ -2401,7 +2444,7 @@ fn verify_concrete_platform_contract_responses(
             return false;
         };
         let rk_val = rk_info.as_ref().and_then(|(path, _)| {
-            let fv = sv.event_slot.fields.get(path)?;
+            let fv = sv.event_slot.field_var_for_sig(sig, path)?;
             let pres = extracted
                 .get(&fv.pres_var)
                 .is_some_and(|s| s.trim() == "true");
@@ -2991,6 +3034,7 @@ pub struct EnvCustomQuerySession {
     env_summary: RequestEnvSummary,
     universe: EventUniverse,
     tier_cert: TierCertificate,
+    active_leaves: BTreeSet<String>,
     polarities: BTreeMap<String, LeafPolarity>,
     provider_tier: ProviderModelTier,
     has_leaves: bool,
@@ -3058,9 +3102,22 @@ impl EnvCustomQuerySession {
 
         let schedule = DeploymentSchedule::ColdStart;
         let provider_tier = env_provider_tier(bundle, env_bundle, config);
+        let env_active_leaves = collect_env_active_leaf_ids(bundle, env_bundle, None);
         let universe = build_universe_for_config(&[bundle], env_bundle.env(), config);
-        let tier_cert = classify_bundle_for_query(bundle, Some(&universe), &polarities, config)?;
-        let has_leaves = !bundle.executable_leaves().is_empty();
+        let active_filter =
+            (!config.tier2.platform_contract.is_any_enabled()).then_some(&env_active_leaves);
+        let tier_cert = classify_bundle_for_env_query(
+            bundle,
+            active_filter,
+            Some(&universe),
+            &polarities,
+            config,
+        )?;
+        let has_leaves = if config.tier2.platform_contract.is_any_enabled() {
+            !bundle.executable_leaves().is_empty()
+        } else {
+            !env_active_leaves.is_empty()
+        };
         let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
         let env_summary = env_bundle.env_summary().clone();
         let cache_cap = config
@@ -3106,6 +3163,7 @@ impl EnvCustomQuerySession {
                 env_summary,
                 universe,
                 tier_cert,
+                active_leaves: env_active_leaves,
                 polarities,
                 provider_tier,
                 has_leaves,
@@ -3173,6 +3231,7 @@ impl EnvCustomQuerySession {
                 env_summary,
                 universe,
                 tier_cert,
+                active_leaves: env_active_leaves,
                 polarities,
                 provider_tier,
                 has_leaves,
@@ -3203,6 +3262,7 @@ impl EnvCustomQuerySession {
                 env_summary,
                 universe,
                 tier_cert,
+                active_leaves: env_active_leaves,
                 polarities,
                 provider_tier,
                 has_leaves,
@@ -3388,6 +3448,7 @@ impl EnvCustomQuerySession {
             env_summary,
             universe,
             tier_cert,
+            active_leaves: env_active_leaves,
             polarities,
             provider_tier,
             has_leaves,
@@ -4148,6 +4209,10 @@ async fn solve_env_custom_query_oneshot_with_proxy(
         q
     };
 
+    let active_leaves =
+        collect_env_active_leaf_ids(bundle, env_bundle, Some(&base_query.expected_leaves));
+    let active_filter =
+        (!config.tier2.platform_contract.is_any_enabled()).then_some(&active_leaves);
     let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
     let sctx = SingleSideCtx {
         bundle,
@@ -4166,11 +4231,13 @@ async fn solve_env_custom_query_oneshot_with_proxy(
         extra_value_queries: &reg_queries,
         allow_pre_cedar_fail_closed: false,
         provider_tier,
+        active_leaves: active_filter,
     };
 
     let cert_opt = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded) {
-        Some(classify_bundle_for_query(
+        Some(classify_bundle_for_env_query(
             bundle,
+            sctx.active_leaves,
             Some(&universe),
             polarities,
             config,
@@ -4184,8 +4251,15 @@ async fn solve_env_custom_query_oneshot_with_proxy(
             Some(DecidableFragment::PropositionalClockMonitor { .. })
         )
     });
-    let (outcome, core_status, sat_cap) =
-        dispatch_single_side_ctx(proc_cfg, proxy, &sctx, cert_opt.as_ref(), false, config).await?;
+    let (outcome, core_status, sat_cap) = Box::pin(dispatch_single_side_ctx(
+        proc_cfg,
+        proxy,
+        &sctx,
+        cert_opt.as_ref(),
+        false,
+        config,
+    ))
+    .await?;
     let probed_bools = if probe_registered_bools
         && matches!(outcome, CheckOutcome::Counterexample { .. })
         && let Some(cap) = sat_cap.as_ref()
@@ -4255,7 +4329,7 @@ pub async fn solve_env_custom_query_with_session(
             || session.base_cvc5_path != config.cvc5_path;
         let (out, spawned_mon, extra_spawns) = if proc_changed {
             let mut temp_proxy = JoinedProxySolver::new(proc_cfg.clone());
-            let res = solve_env_custom_query_oneshot_with_proxy(
+            let res = Box::pin(solve_env_custom_query_oneshot_with_proxy(
                 &proc_cfg,
                 &mut temp_proxy,
                 bundle,
@@ -4266,14 +4340,14 @@ pub async fn solve_env_custom_query_with_session(
                 probe_registered_bools,
                 &session.polarities,
                 config,
-            )
+            ))
             .await;
             let spawns = temp_proxy.process_spawns();
             temp_proxy.clean_up().await;
             let (out, spawned_mon) = res?;
             (out, spawned_mon, spawns)
         } else {
-            let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+            let (out, spawned_mon) = Box::pin(solve_env_custom_query_oneshot_with_proxy(
                 &proc_cfg,
                 &mut session.fallback_proxy,
                 bundle,
@@ -4284,7 +4358,7 @@ pub async fn solve_env_custom_query_with_session(
                 probe_registered_bools,
                 &session.polarities,
                 config,
-            )
+            ))
             .await?;
             (out, spawned_mon, 0)
         };
@@ -4429,7 +4503,7 @@ pub async fn solve_env_custom_query_with_session(
             });
         }
         CompiledIncrementalProbe::NeedsFreshCapture => {
-            let (out, spawned_mon) = solve_env_custom_query_oneshot_with_proxy(
+            let (out, spawned_mon) = Box::pin(solve_env_custom_query_oneshot_with_proxy(
                 &session.proc_cfg,
                 &mut session.fallback_proxy,
                 bundle,
@@ -4440,7 +4514,7 @@ pub async fn solve_env_custom_query_with_session(
                 probe_registered_bools,
                 &session.polarities,
                 config,
-            )
+            ))
             .await?;
             session.extra_user_probes += 1;
             session.extra_check_sat_calls += 1;
@@ -4891,6 +4965,8 @@ pub async fn solve_env_custom_query_with_session(
         } else {
             &[]
         };
+        let session_active_filter =
+            (!config.tier2.platform_contract.is_any_enabled()).then_some(&session.active_leaves);
         let sctx = SingleSideCtx {
             bundle,
             env_bundle,
@@ -4908,15 +4984,16 @@ pub async fn solve_env_custom_query_with_session(
             extra_value_queries: extra_vq,
             allow_pre_cedar_fail_closed,
             provider_tier: session.provider_tier,
+            active_leaves: session_active_filter,
         };
-        dispatch_single_side_ctx(
+        Box::pin(dispatch_single_side_ctx(
             &session.proc_cfg,
             &mut session.fallback_proxy,
             &sctx,
             Some(&session.tier_cert),
             run_tier1_inc,
             config,
-        )
+        ))
         .await?
     };
 
@@ -5008,6 +5085,21 @@ struct SingleSideCtx<'a> {
     extra_value_queries: &'a [String],
     allow_pre_cedar_fail_closed: bool,
     provider_tier: ProviderModelTier,
+    active_leaves: Option<&'a BTreeSet<String>>,
+}
+
+fn filter_active_leaves(
+    leaves: &[crate::bundle::ExecutableTemporalLeaf],
+    active: Option<&BTreeSet<String>>,
+) -> Vec<crate::bundle::ExecutableTemporalLeaf> {
+    match active {
+        Some(ids) => leaves
+            .iter()
+            .filter(|l| ids.contains(&l.id))
+            .cloned()
+            .collect(),
+        None => leaves.to_vec(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5059,6 +5151,32 @@ async fn solve_env_custom_query_with_events(
 
     let schedule = DeploymentSchedule::ColdStart;
     let provider_tier = env_provider_tier(bundle, env_bundle, config);
+    if !bundle.env_has_decision_sig(env_bundle)
+        || base_query
+            .target_terms
+            .iter()
+            .any(|t| *t == Term::from(false))
+    {
+        let core = if assumption_terms.is_empty() {
+            unavailable_core("no assumptions supplied")
+        } else {
+            UnsatCoreStatus::ConfirmedEmpty
+        };
+        let (tier, bcert) = match base_query.mode {
+            EnvQueryMode::OverApproxTier1 => (TierLevel::Tier1AbstractOver, None),
+            EnvQueryMode::ZeroHistory | EnvQueryMode::ExactOrBounded => (
+                TierLevel::Tier0ZeroHistory,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        };
+        return Ok((
+            CheckOutcome::Proved {
+                scope: make_scope(config, provider_tier, tier, schedule, bcert),
+            },
+            core,
+            None,
+        ));
+    }
     let universe = build_universe_for_config(&[bundle], env_bundle.env(), config);
     if !universe.has_decision_sig() {
         let core = if assumption_terms.is_empty() {
@@ -5199,6 +5317,10 @@ async fn solve_env_custom_query_with_events(
         q
     };
 
+    let active_leaves =
+        collect_env_active_leaf_ids(bundle, env_bundle, Some(&base_query.expected_leaves));
+    let active_filter =
+        (!config.tier2.platform_contract.is_any_enabled()).then_some(&active_leaves);
     let compiled_base = CompiledBaseScript::compile(&cedar_prefix)?;
     let sctx = SingleSideCtx {
         bundle,
@@ -5217,13 +5339,15 @@ async fn solve_env_custom_query_with_events(
         extra_value_queries: &[],
         allow_pre_cedar_fail_closed,
         provider_tier,
+        active_leaves: active_filter,
     };
 
     let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
     let mut proxy = JoinedProxySolver::new(proc_cfg.clone());
     let cert_opt = if matches!(base_query.mode, EnvQueryMode::ExactOrBounded) {
-        Some(classify_bundle_for_query(
+        Some(classify_bundle_for_env_query(
             bundle,
+            sctx.active_leaves,
             Some(&universe),
             polarities,
             config,
@@ -5231,14 +5355,14 @@ async fn solve_env_custom_query_with_events(
     } else {
         None
     };
-    let (outcome, core, capture) = dispatch_single_side_ctx(
+    let (outcome, core, capture) = Box::pin(dispatch_single_side_ctx(
         &proc_cfg,
         &mut proxy,
         &sctx,
         cert_opt.as_ref(),
         false,
         config,
-    )
+    ))
     .await?;
     proxy.clean_up().await;
     Ok((outcome, core, capture.map(|c| c.replayed_events)))
@@ -5253,7 +5377,11 @@ async fn dispatch_single_side_ctx(
     config: &AnalysisConfig,
 ) -> Result<SingleSolveOutput> {
     let schedule = DeploymentSchedule::ColdStart;
-    let has_leaves = !sctx.bundle.executable_leaves().is_empty();
+    let has_leaves = if config.tier2.platform_contract.is_any_enabled() {
+        !sctx.bundle.executable_leaves().is_empty()
+    } else {
+        !sctx.plan.leaf_vars.is_empty() || !sctx.query.expected_leaves.is_empty()
+    };
 
     match sctx.query.mode {
         EnvQueryMode::ZeroHistory => {
@@ -5329,8 +5457,13 @@ async fn dispatch_single_side_ctx(
                 Some(c) => c,
                 None => {
                     let pols = all_leaves_bipolar(sctx.bundle.executable_leaves());
-                    owned_cert =
-                        classify_bundle_for_query(sctx.bundle, Some(sctx.universe), &pols, config)?;
+                    owned_cert = classify_bundle_for_env_query(
+                        sctx.bundle,
+                        sctx.active_leaves,
+                        Some(sctx.universe),
+                        &pols,
+                        config,
+                    )?;
                     &owned_cert
                 }
             };
@@ -5382,33 +5515,37 @@ async fn dispatch_single_side_ctx(
                                 .as_ref()
                                 .map(|s| s.stages.clone())
                                 .unwrap_or_else(|| vec![1]);
-                            solve_single_tier2_widening(
+                            Box::pin(solve_single_tier2_widening(
                                 proxy,
                                 sctx,
                                 &stages,
                                 cert.bound_certificate.clone(),
                                 config,
-                            )
+                            ))
                             .await
                         }
                         Some(DecidableFragment::BapaDistinct { .. }) => {
-                            if let Some(plan) = analyze_bapa_distinct_leaves_with_mirror(
+                            let active_bapa_leaves = filter_active_leaves(
                                 sctx.bundle.executable_leaves(),
+                                sctx.active_leaves,
+                            );
+                            if let Some(plan) = analyze_bapa_distinct_leaves_with_mirror(
+                                &active_bapa_leaves,
                                 sctx.universe,
                                 config.clock,
                                 config.mirror,
                             ) {
-                                solve_single_bapa_distinct(
+                                Box::pin(solve_single_bapa_distinct(
                                     proxy,
                                     sctx,
                                     &plan,
                                     cert.bound_certificate.clone(),
                                     config,
-                                )
+                                ))
                                 .await
                             } else {
                                 let k = config.max_history_k;
-                                solve_single_tier3_or_pure(
+                                Box::pin(solve_single_tier3_or_pure(
                                     proxy,
                                     sctx,
                                     Some(k),
@@ -5416,12 +5553,12 @@ async fn dispatch_single_side_ctx(
                                     Some(BoundCertificate::BoundedFallback { max_history_k: k }),
                                     false,
                                     config,
-                                )
+                                ))
                                 .await
                             }
                         }
                         Some(DecidableFragment::SmallTraceMem0 { complete_k, .. }) => {
-                            solve_single_tier3_or_pure(
+                            Box::pin(solve_single_tier3_or_pure(
                                 proxy,
                                 sctx,
                                 Some(complete_k),
@@ -5429,16 +5566,16 @@ async fn dispatch_single_side_ctx(
                                 cert.bound_certificate.clone(),
                                 true,
                                 config,
-                            )
+                            ))
                             .await
                         }
                         Some(DecidableFragment::PropositionalClockMonitor { .. }) => {
-                            if let Some((outcome, vals)) = solve_single_clock_monitor(
+                            if let Some((outcome, vals)) = Box::pin(solve_single_clock_monitor(
                                 proc_cfg,
                                 sctx,
                                 cert.bound_certificate.clone(),
                                 config,
-                            )
+                            ))
                             .await?
                             {
                                 Ok((
@@ -5450,7 +5587,7 @@ async fn dispatch_single_side_ctx(
                                 ))
                             } else {
                                 let k = config.max_history_k;
-                                solve_single_tier3_or_pure(
+                                Box::pin(solve_single_tier3_or_pure(
                                     proxy,
                                     sctx,
                                     Some(k),
@@ -5458,12 +5595,12 @@ async fn dispatch_single_side_ctx(
                                     Some(BoundCertificate::BoundedFallback { max_history_k: k }),
                                     false,
                                     config,
-                                )
+                                ))
                                 .await
                             }
                         }
                         Some(DecidableFragment::HorizonDensityBounded { complete_k }) => {
-                            solve_single_tier3_or_pure(
+                            Box::pin(solve_single_tier3_or_pure(
                                 proxy,
                                 sctx,
                                 Some(complete_k),
@@ -5471,12 +5608,12 @@ async fn dispatch_single_side_ctx(
                                 cert.bound_certificate.clone(),
                                 true,
                                 config,
-                            )
+                            ))
                             .await
                         }
                         _ => {
                             let k = config.max_history_k;
-                            solve_single_tier3_or_pure(
+                            Box::pin(solve_single_tier3_or_pure(
                                 proxy,
                                 sctx,
                                 Some(k),
@@ -5484,7 +5621,7 @@ async fn dispatch_single_side_ctx(
                                 Some(BoundCertificate::BoundedFallback { max_history_k: k }),
                                 false,
                                 config,
-                            )
+                            ))
                             .await
                         }
                     }
@@ -6360,7 +6497,10 @@ async fn solve_single_clock_monitor(
     config: &AnalysisConfig,
 ) -> Result<Option<(CheckOutcome, Option<SatModelCapture>)>> {
     let schedule = DeploymentSchedule::ColdStart;
-    let mon_leaves = localized_monitor_leaves(ctx.bundle, config);
+    let mut mon_leaves = localized_monitor_leaves(ctx.bundle, config);
+    if let Some(active) = ctx.active_leaves {
+        mon_leaves.retain(|l| active.contains(&l.id));
+    }
     let has_pks = bundle_monitor_has_pks(ctx.bundle, ctx.universe, 0, config);
     let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
         &[mon_leaves.as_slice()],
@@ -7501,13 +7641,17 @@ pub async fn compare_bundles(
         return Ok(ComparisonReport::from_env_outcomes(kind, outcomes));
     }
 
+    let same_event_schema =
+        bundle_event_schema_fingerprint(lhs) == bundle_event_schema_fingerprint(rhs);
+
     let mut outcomes = Vec::with_capacity(union_envs.len());
     for env_summary in union_envs {
         let lhs_env = lhs.envs().iter().find(|e| e.env_summary() == &env_summary);
         let rhs_env = rhs.envs().iter().find(|e| e.env_summary() == &env_summary);
         let outcome = match (lhs_env, rhs_env) {
             (Some(le), Some(re)) => {
-                compare_shared_env(lhs, le, rhs, re, kind, schedule, config).await?
+                compare_shared_env(lhs, le, rhs, re, kind, schedule, same_event_schema, config)
+                    .await?
             }
             (Some(le), None) => match kind {
                 ComparisonKind::Disjoint => CheckOutcome::Proved {
@@ -7691,6 +7835,8 @@ struct DualSideCtx<'a> {
     lhs_dec_smt: &'a str,
     rhs_dec_smt: &'a str,
     kind: ComparisonKind,
+    lhs_active_leaves: Option<&'a BTreeSet<String>>,
+    rhs_active_leaves: Option<&'a BTreeSet<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7843,6 +7989,7 @@ async fn check_preswitch_rhs_allow(
         extra_value_queries: &[],
         allow_pre_cedar_fail_closed: false,
         provider_tier: rhs_provider_tier,
+        active_leaves: None,
     };
     let search_k = pre_max_k.min(config.max_history_k);
     let pre_complete = config.max_history_k >= pre_max_k;
@@ -7964,6 +8111,7 @@ async fn compare_shared_env(
     rhs_env: &CompiledEnvBundle,
     kind: ComparisonKind,
     schedule: DeploymentSchedule,
+    same_event_schema: bool,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     if kind == ComparisonKind::Disjoint
@@ -7974,12 +8122,202 @@ async fn compare_shared_env(
         if matches!(pre_outcome, CheckOutcome::Counterexample { .. }) {
             return Ok(pre_outcome);
         }
-        let post_outcome =
-            compare_shared_env_post_switch(lhs, lhs_env, rhs, rhs_env, kind, schedule, config)
-                .await?;
+        let post_outcome = compare_shared_env_post_switch(
+            lhs,
+            lhs_env,
+            rhs,
+            rhs_env,
+            kind,
+            schedule,
+            same_event_schema,
+            config,
+        )
+        .await?;
         return Ok(combine_live_disjoint_outcomes(pre_outcome, post_outcome));
     }
-    compare_shared_env_post_switch(lhs, lhs_env, rhs, rhs_env, kind, schedule, config).await
+    compare_shared_env_post_switch(
+        lhs,
+        lhs_env,
+        rhs,
+        rhs_env,
+        kind,
+        schedule,
+        same_event_schema,
+        config,
+    )
+    .await
+}
+
+fn collect_env_active_leaf_ids(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    extra_expected: Option<&BTreeMap<String, bool>>,
+) -> BTreeSet<String> {
+    let mut active = BTreeSet::new();
+    if let TermType::Record { rty } = env_bundle.symenv().request.context.type_of() {
+        for leaf in bundle.executable_leaves() {
+            if rty.contains_key(leaf.id.as_str()) {
+                active.insert(leaf.id.clone());
+            }
+        }
+    }
+    if let Some(extra) = extra_expected {
+        for k in extra.keys() {
+            active.insert(k.clone());
+        }
+    }
+    active
+}
+
+fn bundle_event_schema_fingerprint(bundle: &CompiledDogwoodBundle) -> Vec<String> {
+    let mut out = Vec::new();
+    let vs = bundle.augmented_schema().as_ref();
+    let hoisted_names: BTreeSet<&str> = bundle
+        .executable_leaves()
+        .iter()
+        .map(|l| l.id.as_str())
+        .chain(bundle.lowered().temporal_fields().map(|f| f.id.as_str()))
+        .chain(
+            bundle
+                .lowered()
+                .nonrelativized_temporal_fields()
+                .map(|f| f.id.as_str()),
+        )
+        .collect();
+
+    // 1. Entity types: kind (Standard vs Enum), descendants (parent hierarchy), and attributes.
+    let mut ent_lines: Vec<String> = vs
+        .entity_types()
+        .map(|ve| {
+            let kind_str = match &ve.kind {
+                ValidatorEntityTypeKind::Enum(choices) => {
+                    let mut ms: Vec<&str> = choices.iter().map(AsRef::<str>::as_ref).collect();
+                    ms.sort_unstable();
+                    format!("enum:{ms:?}")
+                }
+                ValidatorEntityTypeKind::Standard(_) => "std".to_string(),
+                ValidatorEntityTypeKind::External => "ext".to_string(),
+            };
+            let mut desc: Vec<String> = ve.descendants.iter().map(ToString::to_string).collect();
+            desc.sort();
+            let mut attrs: Vec<String> = ve
+                .attributes()
+                .iter()
+                .map(|(k, v)| format!("{k}:{v:?}"))
+                .collect();
+            attrs.sort();
+            format!(
+                "ent:{}|{}|desc={:?}|attrs={:?}",
+                ve.name(),
+                kind_str,
+                desc,
+                attrs
+            )
+        })
+        .collect();
+    ent_lines.sort();
+    out.extend(ent_lines);
+
+    // 2. Action declarations: principal/resource applicability and all non-hoisted context attrs.
+    let mut act_lines: Vec<String> = vs
+        .action_ids()
+        .map(|act| {
+            let mut p_tys: Vec<String> = act
+                .applies_to_principals()
+                .map(ToString::to_string)
+                .collect();
+            p_tys.sort();
+            let mut r_tys: Vec<String> = act
+                .applies_to_resources()
+                .map(ToString::to_string)
+                .collect();
+            r_tys.sort();
+            let mut ctx_attrs: Vec<String> = match act.context_type() {
+                Some(ValType::Record { attrs, .. }) => attrs
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.as_str() != "providers" && !hoisted_names.contains(k.as_str())
+                    })
+                    .map(|(k, v)| format!("{k}:{v:?}"))
+                    .collect(),
+                other => vec![format!("{other:?}")],
+            };
+            ctx_attrs.sort();
+            format!(
+                "act:{}|p={:?}|r={:?}|ctx={:?}",
+                act.name(),
+                p_tys,
+                r_tys,
+                ctx_attrs
+            )
+        })
+        .collect();
+    act_lines.sort();
+    out.extend(act_lines);
+
+    // 3. Event signatures, fields, and pins.
+    let mut sigs: Vec<_> = bundle.lowered().event_signatures().collect();
+    sigs.sort_by(|a, b| {
+        (a.namespace(), a.action(), a.kind()).cmp(&(b.namespace(), b.action(), b.kind()))
+    });
+    for sig in sigs {
+        let action_ctx = find_action_context_attrs(vs, sig.namespace(), sig.action());
+        let mut parts = vec![format!(
+            "sig:{}::{}::{}::{}",
+            sig.namespace().join("::"),
+            sig.action(),
+            sig.kind(),
+            sig.is_decision()
+        )];
+        let mut fparts: Vec<String> = sig
+            .fields()
+            .map(|f| {
+                let p = f.path();
+                let vt = matches!(p.first().map(String::as_str), Some("input" | "output"))
+                    .then(|| action_ctx.and_then(|a| a.get_attr(p[0].as_str())))
+                    .flatten();
+                format!("{}={:?}:{:?}", p.join("."), f.field_type(), vt)
+            })
+            .collect();
+        fparts.sort();
+        parts.extend(fparts);
+        let mut pparts: Vec<String> = sig.pins().map(|p| format!("{p:?}")).collect();
+        pparts.sort();
+        parts.extend(pparts);
+        out.push(parts.join("|"));
+    }
+    out
+}
+
+fn shared_env_leaves_identical(
+    lhs: &CompiledDogwoodBundle,
+    lhs_env: &CompiledEnvBundle,
+    rhs: &CompiledDogwoodBundle,
+    rhs_env: &CompiledEnvBundle,
+) -> bool {
+    let lhs_active = collect_env_active_leaf_ids(lhs, lhs_env, None);
+    let rhs_active = collect_env_active_leaf_ids(rhs, rhs_env, None);
+    if lhs_active != rhs_active {
+        return false;
+    }
+    for leaf_id in &lhs_active {
+        let Some(ll) = lhs.executable_leaves().iter().find(|l| &l.id == leaf_id) else {
+            return false;
+        };
+        let Some(rl) = rhs.executable_leaves().iter().find(|l| &l.id == leaf_id) else {
+            return false;
+        };
+        if ll.content_hash != rl.content_hash
+            || ll.relativized != rl.relativized
+            || ll.principal != rl.principal
+            || ll.resource != rl.resource
+            || ll.target_actions != rl.target_actions
+            || ll.horizon_secs != rl.horizon_secs
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7990,12 +8328,80 @@ async fn compare_shared_env_post_switch(
     rhs_env: &CompiledEnvBundle,
     kind: ComparisonKind,
     schedule: DeploymentSchedule,
+    same_event_schema: bool,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
     let provider_tier = combine_provider_tiers(
         env_provider_tier(lhs, lhs_env, config),
         env_provider_tier(rhs, rhs_env, config),
     );
+
+    if !lhs.env_has_decision_sig(lhs_env) && !rhs.env_has_decision_sig(rhs_env) {
+        return Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        });
+    }
+
+    let lhs_dec = lhs_env.decision_term(config.decision_mode);
+    let rhs_dec = rhs_env.decision_term(config.decision_mode);
+    let statically_impossible = match kind {
+        ComparisonKind::Implies => *lhs_dec == Term::from(false),
+        ComparisonKind::Disjoint => *lhs_dec == Term::from(false) || *rhs_dec == Term::from(false),
+        ComparisonKind::Equivalent => {
+            *lhs_dec == Term::from(false) && *rhs_dec == Term::from(false)
+        }
+    };
+    if statically_impossible {
+        return Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        });
+    }
+
+    // Sound syntactic identity fast-path: when both bundles share identical event schemas,
+    // engine mode, partition keys, zero providers, identical decision/enforce terms, and identical
+    // active temporal leaves under ColdStart / switch_at=0, `Allow_lhs == Allow_rhs` universally.
+    let zero_switch = matches!(
+        schedule,
+        DeploymentSchedule::ColdStart | DeploymentSchedule::LiveUpdate { switch_at: 0 }
+    );
+    if zero_switch
+        && same_event_schema
+        && matches!(kind, ComparisonKind::Implies | ComparisonKind::Equivalent)
+        && *lhs_dec == *rhs_dec
+        && lhs_env.enforce_terms() == rhs_env.enforce_terms()
+        && lhs.engine_mode() == rhs.engine_mode()
+        && lhs.lowered().partition_keys() == rhs.lowered().partition_keys()
+        && provider_tier == ProviderModelTier::None
+        && !bundle_has_external_provider(lhs)
+        && !bundle_has_external_provider(rhs)
+        && !config
+            .tier2
+            .platform_contract
+            .require_response_after_allowed_request
+        && shared_env_leaves_identical(lhs, lhs_env, rhs, rhs_env)
+    {
+        return Ok(CheckOutcome::Proved {
+            scope: make_scope(
+                config,
+                provider_tier,
+                TierLevel::Tier0ZeroHistory,
+                schedule,
+                Some(BoundCertificate::ZeroHistory),
+            ),
+        });
+    }
 
     let universe = build_universe_for_config(&[lhs, rhs], lhs_env.env(), config);
     if !universe.has_decision_sig()
@@ -8083,6 +8489,13 @@ async fn compare_shared_env_post_switch(
         .map(|(s, _)| s.to_string())
         .ok_or_else(|| Error::Serialization("missing rhs decision anchor".into()))?;
 
+    let lhs_active_leaves: BTreeSet<String> = lhs_plan.leaf_vars.keys().cloned().collect();
+    let rhs_active_leaves: BTreeSet<String> = rhs_plan.leaf_vars.keys().cloned().collect();
+    let (lhs_filter, rhs_filter) = if config.tier2.platform_contract.is_any_enabled() {
+        (None, None)
+    } else {
+        (Some(&lhs_active_leaves), Some(&rhs_active_leaves))
+    };
     let dctx = DualSideCtx {
         lhs,
         lhs_env,
@@ -8099,9 +8512,20 @@ async fn compare_shared_env_post_switch(
         lhs_dec_smt: &lhs_dec_smt,
         rhs_dec_smt: &rhs_dec_smt,
         kind,
+        lhs_active_leaves: lhs_filter,
+        rhs_active_leaves: rhs_filter,
     };
 
-    let cert = classify_bundles_pair_for_query(lhs, rhs, Some(&universe), kind, schedule, config)?;
+    let cert = classify_bundles_pair_for_env_query(
+        lhs,
+        rhs,
+        dctx.lhs_active_leaves,
+        dctx.rhs_active_leaves,
+        Some(&universe),
+        kind,
+        schedule,
+        config,
+    )?;
     let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
     let mut proxy = JoinedProxySolver::new(proc_cfg.clone());
 
@@ -8210,11 +8634,12 @@ async fn compare_shared_env_post_switch(
                 Some(DecidableFragment::BapaDistinct { .. })
                     if is_zero_switch_schedule && !dual_request_schemas_differ(&dctx) =>
                 {
-                    let mut combined_leaves = Vec::with_capacity(
-                        lhs.executable_leaves().len() + rhs.executable_leaves().len(),
-                    );
-                    combined_leaves.extend(lhs.executable_leaves().iter().cloned());
-                    combined_leaves.extend(rhs.executable_leaves().iter().cloned());
+                    let mut combined_leaves =
+                        filter_active_leaves(lhs.executable_leaves(), dctx.lhs_active_leaves);
+                    combined_leaves.extend(filter_active_leaves(
+                        rhs.executable_leaves(),
+                        dctx.rhs_active_leaves,
+                    ));
                     if let Some(plan) = analyze_bapa_distinct_leaves_with_mirror(
                         &combined_leaves,
                         &universe,
@@ -8609,8 +9034,14 @@ async fn solve_dual_clock_monitor(
     if dual_decision_event_conformance_differs(Some(ctx.lhs), Some(ctx.rhs), ctx.universe) {
         return Ok(None);
     }
-    let lhs_mon = localized_monitor_leaves(ctx.lhs, config);
-    let rhs_mon = localized_monitor_leaves(ctx.rhs, config);
+    let mut lhs_mon = localized_monitor_leaves(ctx.lhs, config);
+    if let Some(active) = ctx.lhs_active_leaves {
+        lhs_mon.retain(|l| active.contains(&l.id));
+    }
+    let mut rhs_mon = localized_monitor_leaves(ctx.rhs, config);
+    if let Some(active) = ctx.rhs_active_leaves {
+        rhs_mon.retain(|l| active.contains(&l.id));
+    }
     let lhs_has_pks = bundle_monitor_has_pks(ctx.lhs, ctx.universe, 0, config);
     let rhs_has_pks = bundle_monitor_has_pks(ctx.rhs, ctx.universe, 1, config);
     let Ok(compiled) = compile_conditions_to_monitor_with_partition_keys(
@@ -9242,8 +9673,8 @@ async fn try_prove_dual_tier2_single_slot_agg_equiv(
     {
         return Ok(None);
     }
-    let lhs_leaves = ctx.lhs.executable_leaves();
-    let rhs_leaves = ctx.rhs.executable_leaves();
+    let lhs_leaves = filter_active_leaves(ctx.lhs.executable_leaves(), ctx.lhs_active_leaves);
+    let rhs_leaves = filter_active_leaves(ctx.rhs.executable_leaves(), ctx.rhs_active_leaves);
     if lhs_leaves.is_empty() || lhs_leaves.len() != rhs_leaves.len() {
         return Ok(None);
     }
@@ -9263,12 +9694,11 @@ async fn try_prove_dual_tier2_single_slot_agg_equiv(
 
     // Step 1: 1-slot universal per-event contribution equality check.
     let mut windows = BTreeSet::new();
-    for bundle in [ctx.lhs, ctx.rhs] {
+    for leaf in lhs_leaves.iter().chain(rhs_leaves.iter()) {
         let mut stats = crate::tier::FlatFragmentStats::default();
-        for leaf in bundle.executable_leaves() {
-            let _ = crate::tier::analyze_flat_condition(&leaf.condition, &mut stats);
+        if crate::tier::analyze_flat_condition(&leaf.condition, &mut stats) {
+            windows.extend(stats.windows);
         }
-        windows.extend(stats.windows);
     }
     let buckets = build_age_buckets(&windows, config.clock);
 
@@ -10660,6 +11090,7 @@ mod tests {
                 make_sig(1, "Delete", "error", false, true),
             ],
             tracked_fields,
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -10694,6 +11125,7 @@ mod tests {
                     sig_var: format!("sig_{sig_id}"),
                     fixed_sig: Some(sig_id),
                     fields,
+                    typed_fields: BTreeMap::new(),
                 },
             }
         };

@@ -1815,6 +1815,7 @@ async fn p3_clock_monitor_24h_unbounded_and_86401_forced_chain_e2e() {
             side_pins: vec![Vec::new()],
         }],
         tracked_fields: BTreeMap::new(),
+        tracked_typed_fields: BTreeMap::new(),
         current_decision_sigs: vec![0],
         side_partition_keys: vec![Vec::new()],
         side_unlogged_isolation: vec![false],

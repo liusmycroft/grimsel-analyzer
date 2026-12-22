@@ -14,8 +14,8 @@ use crate::bundle::{
 };
 use crate::classifier::{
     BoundCertificate, LeafPolarity, QueryContributionSpec, all_leaves_bipolar,
-    build_sound_slot_schedule, classify_mem0_pair, classify_mem0_single, compute_integer_cone_j,
-    compute_sound_flat_bound, derive_proven_sum_field_bounds,
+    build_sound_slot_schedule, classify_mem0_pair_filtered, classify_mem0_single_filtered,
+    compute_integer_cone_j, compute_sound_flat_bound, derive_proven_sum_field_bounds,
     derive_proven_sum_field_bounds_with_universe_and_mirror, domain_was_narrowed,
     effective_symbolic_domain, scan_comparison_leaf_polarities,
 };
@@ -891,9 +891,33 @@ pub fn classify_bundle_for_query(
     polarities: &BTreeMap<String, LeafPolarity>,
     config: &AnalysisConfig,
 ) -> Result<TierCertificate> {
+    classify_bundle_for_env_query(bundle, None, universe, polarities, config)
+}
+
+/// 单策略单 `RequestEnv` 四级可判定分类：当提供 `active_leaf_ids` 时，仅对该环境上下文中
+/// 实际存在的时序叶计界并路由，使无时序叶环境直接落入 Tier-0 零历史精确证明。
+pub fn classify_bundle_for_env_query(
+    bundle: &CompiledDogwoodBundle,
+    active_leaf_ids: Option<&BTreeSet<String>>,
+    universe: Option<&EventUniverse>,
+    polarities: &BTreeMap<String, LeafPolarity>,
+    config: &AnalysisConfig,
+) -> Result<TierCertificate> {
     config.validate()?;
-    let leaves = bundle.executable_leaves();
-    let max_horizon = bundle.max_horizon_secs();
+    let filtered_leaves: Vec<ExecutableTemporalLeaf>;
+    let leaves: &[ExecutableTemporalLeaf] = match active_leaf_ids {
+        Some(active) => {
+            filtered_leaves = bundle
+                .executable_leaves()
+                .iter()
+                .filter(|l| active.contains(&l.id))
+                .cloned()
+                .collect();
+            &filtered_leaves
+        }
+        None => bundle.executable_leaves(),
+    };
+    let max_horizon = leaves.iter().map(|l| l.horizon_secs).max().unwrap_or(0);
     if leaves.is_empty() {
         return Ok(TierCertificate {
             tier: TierLevel::Tier0ZeroHistory,
@@ -903,7 +927,7 @@ pub fn classify_bundle_for_query(
             slot_schedule: None,
             bound_certificate: Some(BoundCertificate::ZeroHistory),
             notes: vec![
-                "policy contains no temporal leaves; using Tier-0 zero-history exact encoding"
+                "policy environment contains no active temporal leaves; using Tier-0 zero-history exact encoding"
                     .into(),
             ],
         });
@@ -979,9 +1003,10 @@ pub fn classify_bundle_for_query(
         || effective_universe
             .is_some_and(|u| u.side_partition_keys.first().is_some_and(|p| !p.is_empty()));
     let mut notes_accum = Vec::new();
-    match classify_mem0_single(
+    match classify_mem0_single_filtered(
         bundle,
         polarities,
+        active_leaf_ids,
         has_pks,
         config,
         config.tier2.mem0_complete_k_cap,
@@ -1017,7 +1042,10 @@ pub fn classify_bundle_for_query(
     if config.tier2.enable_clock_monitor
         && let Some(u) = effective_universe
     {
-        let mon_leaves = localized_monitor_leaves(bundle, config);
+        let mut mon_leaves = localized_monitor_leaves(bundle, config);
+        if let Some(active) = active_leaf_ids {
+            mon_leaves.retain(|l| active.contains(&l.id));
+        }
         match compile_conditions_to_monitor_with_partition_keys(
             &[mon_leaves.as_slice()],
             u,
@@ -1115,12 +1143,36 @@ pub fn classify_bundles_pair_for_query(
     schedule: DeploymentSchedule,
     config: &AnalysisConfig,
 ) -> Result<TierCertificate> {
+    classify_bundles_pair_for_env_query(lhs, rhs, None, None, universe, kind, schedule, config)
+}
+
+/// 双策略单 `RequestEnv` 联合四级可判定分类：当提供 `lhs_active_ids` / `rhs_active_ids` 时，
+/// 仅对该环境上下文中实际存在的时序叶计界并路由。
+#[allow(clippy::too_many_arguments)]
+pub fn classify_bundles_pair_for_env_query(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    lhs_active_ids: Option<&BTreeSet<String>>,
+    rhs_active_ids: Option<&BTreeSet<String>>,
+    universe: Option<&EventUniverse>,
+    kind: ComparisonKind,
+    schedule: DeploymentSchedule,
+    config: &AnalysisConfig,
+) -> Result<TierCertificate> {
     config.validate()?;
     let mut leaves =
         Vec::with_capacity(lhs.executable_leaves().len() + rhs.executable_leaves().len());
-    leaves.extend_from_slice(lhs.executable_leaves());
-    leaves.extend_from_slice(rhs.executable_leaves());
-    let max_h = lhs.max_horizon_secs().max(rhs.max_horizon_secs());
+    for l in lhs.executable_leaves() {
+        if lhs_active_ids.is_none_or(|active| active.contains(&l.id)) {
+            leaves.push(l.clone());
+        }
+    }
+    for l in rhs.executable_leaves() {
+        if rhs_active_ids.is_none_or(|active| active.contains(&l.id)) {
+            leaves.push(l.clone());
+        }
+    }
+    let max_h = leaves.iter().map(|l| l.horizon_secs).max().unwrap_or(0);
 
     // Matches `Authorizer::update` (`dogwood-language/src/authorize/mod.rs:545-553`):
     // when partitioned evaluation is requested (by config, `lhs`, or pre-update `rhs`),
@@ -1242,11 +1294,13 @@ pub fn classify_bundles_pair_for_query(
         || flat_universe
             .is_some_and(|u| u.side_partition_keys.get(1).is_some_and(|p| !p.is_empty()));
     let mut notes_accum = Vec::new();
-    match classify_mem0_pair(
+    match classify_mem0_pair_filtered(
         lhs,
         rhs,
         &lhs_pols,
         &rhs_pols,
+        lhs_active_ids,
+        rhs_active_ids,
         lhs_has_pks,
         rhs_has_pks,
         schedule,
@@ -1285,8 +1339,14 @@ pub fn classify_bundles_pair_for_query(
         && config.tier2.enable_clock_monitor
         && let Some(u) = flat_universe
     {
-        let lhs_mon = localized_monitor_leaves(lhs, config);
-        let rhs_mon = localized_monitor_leaves(rhs, config);
+        let mut lhs_mon = localized_monitor_leaves(lhs, config);
+        if let Some(active) = lhs_active_ids {
+            lhs_mon.retain(|l| active.contains(&l.id));
+        }
+        let mut rhs_mon = localized_monitor_leaves(rhs, config);
+        if let Some(active) = rhs_active_ids {
+            rhs_mon.retain(|l| active.contains(&l.id));
+        }
         match compile_conditions_to_monitor_with_partition_keys(
             &[lhs_mon.as_slice(), rhs_mon.as_slice()],
             u,

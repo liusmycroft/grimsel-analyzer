@@ -19,6 +19,13 @@
 //!   `cargo test --release -p grimsel-analyzer --test eval_baselines -- --ignored --exact eval_all_baselines_and_export_json --nocapture`
 
 #![recursion_limit = "256"]
+#![allow(
+    clippy::collapsible_if,
+    clippy::doc_overindented_list_items,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::wrong_self_convention
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -5254,7 +5261,7 @@ fn reconstruct_tier3_events_for_replay(
 
         let mut logged_tree: BTreeMap<String, Value> = BTreeMap::new();
         // 1. Decode all tracked SMT fields present on this slot
-        for (path, fvar) in &slot.event_slot.fields {
+        for (path, _, fvar) in slot.event_slot.iter_typed_fields() {
             if !sig.fields.contains_key(path) {
                 continue;
             }

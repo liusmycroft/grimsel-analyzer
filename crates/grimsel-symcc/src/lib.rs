@@ -77,8 +77,9 @@ pub use config::{
     ReplayBudget, RequestEnvSummary, Result, Tier2Config,
 };
 pub use queries::{
-    FlowQuerySpec, QuotaRaceQuerySpec, sig_matches_action_spec, solve_cross_partition_bleed,
-    solve_flow_perimeter_query, solve_quota_race_query,
+    FlowQuerySpec, QuotaRaceQuerySpec, action_parts_match_spec, action_spec_matches,
+    sig_matches_action_spec, solve_cross_partition_bleed, solve_flow_perimeter_query,
+    solve_quota_race_query,
 };
 pub use session::{
     CompiledBaseScript, CoreScopeKey, CoreValidity, EnvIncrementalSession, IncrementalCheckResult,

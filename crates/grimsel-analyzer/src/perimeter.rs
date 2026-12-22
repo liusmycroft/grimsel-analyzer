@@ -20,9 +20,10 @@ use grimsel_symcc::{
     AnalysisConfig, BoundCertificate, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle,
     CustomEnvQuery, DecisionKind, DecisionMode, DeploymentSchedule, EnvCustomQuerySession,
     EnvQueryMode, Error, FlowQuerySpec, ProofScope, ProviderModelTier, QuotaRaceQuerySpec,
-    RequestEnvSummary, Result, TierLevel, TraceWitness, check_always_denies, check_equivalent,
-    solve_cross_partition_bleed, solve_env_custom_query, solve_env_custom_query_with_session,
-    solve_flow_perimeter_query, solve_quota_race_query,
+    RequestEnvSummary, Result, TierLevel, TraceWitness, action_parts_match_spec,
+    action_spec_matches, check_always_denies, check_equivalent, solve_cross_partition_bleed,
+    solve_env_custom_query, solve_env_custom_query_with_session, solve_flow_perimeter_query,
+    solve_quota_race_query,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1225,7 +1226,7 @@ impl RegistryConsistencyConfig {
     }
 
     /// Returns `true` when `agent_id` resolves against either an exact-ID declaration or a
-    /// matching wildcard fallback entry (`oh-agent-server-*`, `paseo-grimsel-*`, etc.).
+    /// matching wildcard fallback entry (`oh-agent-server-*`, `sandbox-agent-*`, etc.).
     pub fn is_agent_declared(&self, agent_id: &str) -> bool {
         self.resolve_agent(agent_id, None).is_some()
     }
@@ -4630,7 +4631,18 @@ async fn solve_allow_violation_query(
     cond: Term,
     config: &AnalysisConfig,
 ) -> Result<CheckOutcome> {
-    let viol = term_factory::and(env_bundle.decision_term(config.decision_mode).clone(), cond);
+    let dec = env_bundle.decision_term(config.decision_mode);
+    if *dec == Term::from(false) || cond == Term::from(false) {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            )
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+        });
+    }
+    let viol = term_factory::and(dec.clone(), cond);
     let q = CustomEnvQuery {
         target_terms: vec![viol],
         mode: EnvQueryMode::ExactOrBounded,
@@ -4639,6 +4651,133 @@ async fn solve_allow_violation_query(
         expected_leaves: BTreeMap::new(),
     };
     solve_env_custom_query(bundle, env_bundle, &q, config).await
+}
+
+struct PendingAllowViolation {
+    cond: Term,
+    rule_id: String,
+    message: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_allow_violation_batch(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    dimension: PerimeterDimension,
+    pending: Vec<PendingAllowViolation>,
+    config: &AnalysisConfig,
+    best_scope: &mut Option<ProofScope>,
+    violations: &mut Vec<PerimeterViolation>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let env_sum = env_bundle.env_summary();
+    let dec = env_bundle.decision_term(config.decision_mode);
+    let zero_proved = || CheckOutcome::Proved {
+        scope: ProofScope::from_config(
+            config,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        )
+        .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+    };
+    if *dec == Term::from(false) {
+        for item in pending {
+            record_perimeter_outcome(
+                dimension,
+                env_sum.clone(),
+                zero_proved(),
+                item.rule_id,
+                item.message,
+                best_scope,
+                violations,
+            );
+        }
+        return Ok(());
+    }
+
+    let mut live: Vec<(Term, PendingAllowViolation)> = Vec::with_capacity(pending.len());
+    for item in pending {
+        if item.cond == Term::from(false) {
+            record_perimeter_outcome(
+                dimension,
+                env_sum.clone(),
+                zero_proved(),
+                item.rule_id,
+                item.message,
+                best_scope,
+                violations,
+            );
+        } else {
+            let viol = term_factory::and(dec.clone(), item.cond.clone());
+            live.push((viol, item));
+        }
+    }
+    if live.is_empty() {
+        return Ok(());
+    }
+    if live.len() == 1 {
+        let (_, item) = live.pop().unwrap();
+        let outcome = solve_allow_violation_query(bundle, env_bundle, item.cond, config).await?;
+        record_perimeter_outcome(
+            dimension,
+            env_sum.clone(),
+            outcome,
+            item.rule_id,
+            item.message,
+            best_scope,
+            violations,
+        );
+        return Ok(());
+    }
+
+    let mut registered: Vec<Term> = Vec::with_capacity(live.len());
+    let mut seen_reg: BTreeSet<Term> = BTreeSet::new();
+    for (viol, _) in &live {
+        push_unique_bool_term(&mut registered, &mut seen_reg, viol.clone());
+    }
+    let mut session = Box::pin(EnvCustomQuerySession::new(
+        bundle,
+        env_bundle,
+        &registered,
+        config,
+    ))
+    .await?;
+    let batch_res: Result<()> = async {
+        for (viol, item) in live {
+            let q = CustomEnvQuery {
+                target_terms: vec![viol],
+                mode: EnvQueryMode::ExactOrBounded,
+                expected_decision: Some(DecisionKind::Allow),
+                expect_error: false,
+                expected_leaves: BTreeMap::new(),
+            };
+            let out = solve_env_custom_query_with_session(
+                &mut session,
+                bundle,
+                env_bundle,
+                &q,
+                &[],
+                false,
+                config,
+            )
+            .await?;
+            record_perimeter_outcome(
+                dimension,
+                env_sum.clone(),
+                out.outcome,
+                item.rule_id,
+                item.message,
+                best_scope,
+                violations,
+            );
+        }
+        Ok(())
+    }
+    .await;
+    session.shutdown().await;
+    batch_res
 }
 
 fn all_matching_envs_have_attr(
@@ -4812,22 +4951,18 @@ async fn check_identity_dimension(
             }
             let symenv = env_bundle.symenv();
             let ctx = &symenv.request.context;
+            let mut pending: Vec<PendingAllowViolation> = Vec::new();
 
             if let Some(ref path) = in_scope_path
                 && let Some((val_t, pres_t)) = resolve_record_path_term(ctx.clone(), path, symenv)
                 && val_t.type_of() == TermType::Bool
             {
                 let cond = guard_with_presence(pres_t, term_factory::not(val_t));
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Identity,
-                    env_sum.clone(),
-                    outcome,
-                    "identity:delegation_in_scope",
-                    "Allowed request carries an out-of-scope delegation credential (delegation.in_scope is false)",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "identity:delegation_in_scope".into(),
+                    message: "Allowed request carries an out-of-scope delegation credential (delegation.in_scope is false)".into(),
+                });
             }
 
             if let (Some(path), Some(max_hops)) = (&max_hops_path, id_cfg.max_delegation_hops)
@@ -4836,16 +4971,13 @@ async fn check_identity_dimension(
             {
                 let exceeded = term_factory::bvslt(Term::from(max_hops), val_t);
                 let cond = guard_with_presence(pres_t, exceeded);
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Identity,
-                    env_sum.clone(),
-                    outcome,
-                    "identity:max_delegation_hops",
-                    format!("Allowed request delegation chain hop count exceeds limit {max_hops}"),
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "identity:max_delegation_hops".into(),
+                    message: format!(
+                        "Allowed request delegation chain hop count exceeds limit {max_hops}"
+                    ),
+                });
             }
 
             if let (Some(risk_path), Some(max_risk)) = (&max_risk_path, id_cfg.max_risk_score)
@@ -4862,19 +4994,26 @@ async fn check_identity_dimension(
                 if let Some(req_pres) = req_guard {
                     let exceeded = term_factory::bvslt(Term::from(max_risk), val_t);
                     let cond = guard_with_presence(req_pres, guard_with_presence(pres_t, exceeded));
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Identity,
-                        env_sum.clone(),
-                        outcome,
-                        "identity:max_risk",
-                        format!("Allowed request principal risk score exceeds limit {max_risk}"),
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "identity:max_risk".into(),
+                        message: format!(
+                            "Allowed request principal risk score exceeds limit {max_risk}"
+                        ),
+                    });
                 }
             }
+
+            run_allow_violation_batch(
+                bundle,
+                env_bundle,
+                PerimeterDimension::Identity,
+                pending,
+                config,
+                &mut best_scope,
+                violations,
+            )
+            .await?;
         }
     }
 
@@ -5354,6 +5493,7 @@ async fn check_network_dimension(
             }
             let symenv = env_bundle.symenv();
             let ctx = &symenv.request.context;
+            let mut pending: Vec<PendingAllowViolation> = Vec::new();
 
             if let Some(ref host_path) = egress_host_path
                 && let Some((val_t, pres_t)) =
@@ -5362,16 +5502,12 @@ async fn check_network_dimension(
             {
                 let any_allowed = build_any_pattern_match_term(&val_t, &allowed_host_patterns);
                 let cond = guard_with_presence(pres_t, term_factory::not(any_allowed));
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Network,
-                    env_sum.clone(),
-                    outcome,
-                    "network:egress_hosts",
-                    "Allowed outbound request target host is outside allowed_egress_hosts",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "network:egress_hosts".into(),
+                    message: "Allowed outbound request target host is outside allowed_egress_hosts"
+                        .into(),
+                });
             }
 
             if run_egress_clearance
@@ -5435,34 +5571,22 @@ async fn check_network_dimension(
                     );
                     let cond =
                         guard_with_presence(conf_pres.clone(), term_factory::not(cleared_ok));
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Network,
-                        env_sum.clone(),
-                        outcome,
-                        "network:egress_conf_clearance",
-                        "Allowed outbound request carries confidentiality or integrity classes not cleared for target",
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "network:egress_conf_clearance".into(),
+                        message: "Allowed outbound request carries confidentiality or integrity classes not cleared for target".into(),
+                    });
                 }
 
                 if let Some(ref probe) = unknown_conf_probe {
                     let carries_unknown =
                         term_factory::set_member(Term::from(Attr::new(probe)), conf_t.clone());
                     let cond = guard_with_presence(conf_pres.clone(), carries_unknown);
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Network,
-                        env_sum.clone(),
-                        outcome,
-                        "network:egress_positive_conf_bound",
-                        "Outbound sink lacks a positive containsAll/isEmpty confidentiality bound and allows arbitrary unknown confidentiality classes",
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "network:egress_positive_conf_bound".into(),
+                        message: "Outbound sink lacks a positive containsAll/isEmpty confidentiality bound and allows arbitrary unknown confidentiality classes".into(),
+                    });
                 }
 
                 if let Some(ref probe_tag) = unknown_res_tag_probe {
@@ -5490,17 +5614,11 @@ async fn check_network_dimension(
                             term_factory::not(has_specific_target_tag),
                         ),
                     );
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Network,
-                        env_sum.clone(),
-                        outcome,
-                        "network:egress_conf_requires_target_tag",
-                        "Allowed outbound request carrying confidentiality classes is permitted without an explicit cleared target resource tag (res_tags)",
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "network:egress_conf_requires_target_tag".into(),
+                        message: "Allowed outbound request carrying confidentiality classes is permitted without an explicit cleared target resource tag (res_tags)".into(),
+                    });
                 }
 
                 if net.require_clean_integ_for_conf {
@@ -5517,17 +5635,11 @@ async fn check_network_dimension(
                         conf_pres,
                         term_factory::and(conf_non_empty, term_factory::not(integ_clean)),
                     );
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Network,
-                        env_sum.clone(),
-                        outcome,
-                        "network:egress_conf_requires_clean_integ",
-                        "Allowed outbound request carries confidentiality classes alongside non-empty integrity defects (payload_integ_classes)",
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "network:egress_conf_requires_clean_integ".into(),
+                        message: "Allowed outbound request carries confidentiality classes alongside non-empty integrity defects (payload_integ_classes)".into(),
+                    });
                 }
             }
 
@@ -5538,17 +5650,24 @@ async fn check_network_dimension(
             {
                 let any_tag = build_any_tag_member_term(&val_t, &net.forbidden_conf_tags);
                 let cond = guard_with_presence(pres_t, any_tag);
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Network,
-                    env_sum.clone(),
-                    outcome,
-                    "network:egress_conf_tags",
-                    "Allowed outbound request carries forbidden confidentiality tags",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "network:egress_conf_tags".into(),
+                    message: "Allowed outbound request carries forbidden confidentiality tags"
+                        .into(),
+                });
             }
+
+            run_allow_violation_batch(
+                bundle,
+                env_bundle,
+                PerimeterDimension::Network,
+                pending,
+                config,
+                &mut best_scope,
+                violations,
+            )
+            .await?;
         }
     }
 
@@ -6013,6 +6132,7 @@ async fn check_flow_dimension(
 
         let symenv = env_bundle.symenv();
         let ctx = &symenv.request.context;
+        let mut pending: Vec<PendingAllowViolation> = Vec::new();
 
         if is_integ_clearance_target
             && let Some(ref p) = sink_integ_clearance_path
@@ -6022,16 +6142,11 @@ async fn check_flow_dimension(
             let allowed_set = build_string_set_literal(&flow.sink_integ_cleared_classes);
             let cleared = term_factory::set_subset(val_t, allowed_set);
             let cond = guard_with_presence(pres_t, term_factory::not(cleared));
-            let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-            record_perimeter_outcome(
-                PerimeterDimension::Flow,
-                env_sum.clone(),
-                outcome,
-                "flow:sink_integ_clearance",
-                "Destructive or gated sink action is allowed while principal carries uncleared integrity defect classes",
-                &mut best_scope,
-                violations,
-            );
+            pending.push(PendingAllowViolation {
+                cond,
+                rule_id: "flow:sink_integ_clearance".into(),
+                message: "Destructive or gated sink action is allowed while principal carries uncleared integrity defect classes".into(),
+            });
         }
 
         if let Some(ref tg) = resolved_transition
@@ -6048,16 +6163,11 @@ async fn check_flow_dimension(
             {
                 let prov_ok = guard_with_presence(pres_t, val_t);
                 let cond = term_factory::not(prov_ok);
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Flow,
-                    env_sum.clone(),
-                    outcome,
-                    "flow:transition_provenance_clean",
-                    "Transition action is allowed when trusted transition context is absent or provenance_clean is false",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "flow:transition_provenance_clean".into(),
+                    message: "Transition action is allowed when trusted transition context is absent or provenance_clean is false".into(),
+                });
             }
 
             let approval_ok_opt = tg.approval_verified_path.as_ref().and_then(|p| {
@@ -6269,16 +6379,11 @@ async fn check_flow_dimension(
 
                 let authorized = term_factory::or(approval_ok, role_ok);
                 let cond = term_factory::not(authorized);
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Flow,
-                    env_sum.clone(),
-                    outcome,
-                    "flow:transition_authority",
-                    "Transition action is allowed without verifying an explicit direct_roles whitelist or kernel-verified approval_verified release approval",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "flow:transition_authority".into(),
+                    message: "Transition action is allowed without verifying an explicit direct_roles whitelist or kernel-verified approval_verified release approval".into(),
+                });
             }
 
             let bound_actions: &[String] = if tg.cfg.from_conf_bound_actions.is_empty() {
@@ -6306,16 +6411,11 @@ async fn check_flow_dimension(
                     not_approved.clone(),
                     guard_with_presence(from_pres, carries_unknown),
                 );
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Flow,
-                    env_sum.clone(),
-                    outcome,
-                    "flow:transition_from_conf_bound",
-                    "Non-approval declassification rule lacks a positive containsAll upper bound on from_conf_classes, allowing arbitrary unknown confidentiality classes",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "flow:transition_from_conf_bound".into(),
+                    message: "Non-approval declassification rule lacks a positive containsAll upper bound on from_conf_classes, allowing arbitrary unknown confidentiality classes".into(),
+                });
             }
 
             if tg.cfg.direct_role_rules.is_empty()
@@ -6330,16 +6430,11 @@ async fn check_flow_dimension(
                     not_approved.clone(),
                     guard_with_presence(to_pres, to_non_empty),
                 );
-                let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                record_perimeter_outcome(
-                    PerimeterDimension::Flow,
-                    env_sum.clone(),
-                    outcome,
-                    "flow:transition_to_conf_bound",
-                    "Non-approval declassification rule does not require to_conf.isEmpty(), allowing arbitrary target confidentiality label transitions",
-                    &mut best_scope,
-                    violations,
-                );
+                pending.push(PendingAllowViolation {
+                    cond,
+                    rule_id: "flow:transition_to_conf_bound".into(),
+                    message: "Non-approval declassification rule does not require to_conf.isEmpty(), allowing arbitrary target confidentiality label transitions".into(),
+                });
             }
 
             let integ_bound_actions: &[String] = if tg.cfg.from_integ_bound_actions.is_empty() {
@@ -6375,17 +6470,11 @@ async fn check_flow_dimension(
                 }
                 if let Some(unknown_term) = carries_unknown {
                     let cond = term_factory::and(not_approved, unknown_term);
-                    let outcome =
-                        solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-                    record_perimeter_outcome(
-                        PerimeterDimension::Flow,
-                        env_sum.clone(),
-                        outcome,
-                        "flow:transition_from_integ_bound",
-                        "Non-approval endorsement rule lacks a positive containsAll upper bound on from_integ_classes/removed_integ_classes (or from_integ/removed_integ), allowing arbitrary unknown integrity defects",
-                        &mut best_scope,
-                        violations,
-                    );
+                    pending.push(PendingAllowViolation {
+                        cond,
+                        rule_id: "flow:transition_from_integ_bound".into(),
+                        message: "Non-approval endorsement rule lacks a positive containsAll upper bound on from_integ_classes/removed_integ_classes (or from_integ/removed_integ), allowing arbitrary unknown integrity defects".into(),
+                    });
                 }
             }
         }
@@ -6395,36 +6484,38 @@ async fn check_flow_dimension(
                 continue;
             }
             if let Some((_, pres_opt)) = resolve_record_path_term(ctx.clone(), path, symenv) {
-                let outcome = match pres_opt {
-                    Some(pres_t) => {
-                        solve_allow_violation_query(
-                            bundle,
-                            env_bundle,
-                            term_factory::not(pres_t),
-                            config,
-                        )
-                        .await?
-                    }
-                    None => CheckOutcome::Proved {
-                        scope: ProofScope::from_config(
-                            config,
-                            ProviderModelTier::None,
-                            TierLevel::Tier0ZeroHistory,
-                        ),
-                    },
-                };
                 let path_str = path.join(".");
-                record_perimeter_outcome(
-                    PerimeterDimension::Flow,
-                    env_sum.clone(),
-                    outcome,
-                    format!("flow:context_completeness:{path_str}"),
-                    format!(
-                        "Gated action is not denied fail-closed when required trusted context `{path_str}` is absent"
-                    ),
-                    &mut best_scope,
-                    violations,
-                );
+                match pres_opt {
+                    Some(pres_t) => {
+                        pending.push(PendingAllowViolation {
+                            cond: term_factory::not(pres_t),
+                            rule_id: format!("flow:context_completeness:{path_str}"),
+                            message: format!(
+                                "Gated action is not denied fail-closed when required trusted context `{path_str}` is absent"
+                            ),
+                        });
+                    }
+                    None => {
+                        let outcome = CheckOutcome::Proved {
+                            scope: ProofScope::from_config(
+                                config,
+                                ProviderModelTier::None,
+                                TierLevel::Tier0ZeroHistory,
+                            ),
+                        };
+                        record_perimeter_outcome(
+                            PerimeterDimension::Flow,
+                            env_sum.clone(),
+                            outcome,
+                            format!("flow:context_completeness:{path_str}"),
+                            format!(
+                                "Gated action is not denied fail-closed when required trusted context `{path_str}` is absent"
+                            ),
+                            &mut best_scope,
+                            violations,
+                        );
+                    }
+                }
             }
         }
 
@@ -6435,16 +6526,11 @@ async fn check_flow_dimension(
         {
             let any_tag = build_any_tag_member_term(&val_t, &flow.forbidden_sink_conf_tags);
             let cond = guard_with_presence(pres_t, any_tag);
-            let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-            record_perimeter_outcome(
-                PerimeterDimension::Flow,
-                env_sum.clone(),
-                outcome,
-                "flow:sink_conf_tags",
-                "Sensitive sink action is allowed while principal carries forbidden confidentiality tags",
-                &mut best_scope,
-                violations,
-            );
+            pending.push(PendingAllowViolation {
+                cond,
+                rule_id: "flow:sink_conf_tags".into(),
+                message: "Sensitive sink action is allowed while principal carries forbidden confidentiality tags".into(),
+            });
         }
 
         if is_integ_target
@@ -6454,17 +6540,23 @@ async fn check_flow_dimension(
         {
             let any_tag = build_any_tag_member_term(&val_t, &flow.forbidden_sink_integ_tags);
             let cond = guard_with_presence(pres_t, any_tag);
-            let outcome = solve_allow_violation_query(bundle, env_bundle, cond, config).await?;
-            record_perimeter_outcome(
-                PerimeterDimension::Flow,
-                env_sum.clone(),
-                outcome,
-                "flow:sink_integ_tags",
-                "Destructive or gated sink action is allowed while principal carries forbidden integrity defect tags",
-                &mut best_scope,
-                violations,
-            );
+            pending.push(PendingAllowViolation {
+                cond,
+                rule_id: "flow:sink_integ_tags".into(),
+                message: "Destructive or gated sink action is allowed while principal carries forbidden integrity defect tags".into(),
+            });
         }
+
+        run_allow_violation_batch(
+            bundle,
+            env_bundle,
+            PerimeterDimension::Flow,
+            pending,
+            config,
+            &mut best_scope,
+            violations,
+        )
+        .await?;
     }
 
     if let Some(scope) = best_scope {
@@ -7056,29 +7148,7 @@ fn predicate_matches_action_spec(
     pred: &dogwood_language::temporal_ast::Predicate,
     spec: &str,
 ) -> bool {
-    let spec_trimmed = spec.trim();
-    if spec_trimmed.is_empty() {
-        return false;
-    }
-    let full_action = if pred.namespace.is_empty() {
-        format!("\"{}\"", pred.action)
-    } else {
-        format!("{}::\"{}\"", pred.namespace.join("::"), pred.action)
-    };
-    let full_with_kind = format!("{full_action}::{}", pred.kind);
-    if spec_trimmed == full_action || spec_trimmed == full_with_kind || spec_trimmed == pred.action
-    {
-        return true;
-    }
-    if let Some(before_kind) = spec_trimmed
-        .strip_suffix(pred.kind.as_str())
-        .and_then(|s| s.strip_suffix("::"))
-        && before_kind.ends_with('"')
-    {
-        return action_spec_matches(&full_action, before_kind);
-    }
-    action_spec_matches(&full_action, spec_trimmed)
-        || action_spec_matches(&full_with_kind, spec_trimmed)
+    action_parts_match_spec(&pred.namespace, &pred.action, &pred.kind, spec)
 }
 
 fn condition_references_action_spec(
@@ -8066,110 +8136,8 @@ fn is_global_proof(scope: &ProofScope) -> bool {
 // 四维周界 Term 构造与参数路径解析
 // ---------------------------------------------------------------------------
 
-struct ParsedActionSpec<'a> {
-    ns: Option<&'a str>,
-    base: &'a str,
-    suffix: Option<&'a str>,
-}
-
-fn parse_action_spec(raw: &str) -> ParsedActionSpec<'_> {
-    let s = raw.trim();
-    let (core, outer_suffix) = if let Some(prefix) = s.strip_suffix("::request")
-        && prefix.ends_with('"')
-    {
-        (prefix, Some("request"))
-    } else if let Some(prefix) = s.strip_suffix("::response")
-        && prefix.ends_with('"')
-    {
-        (prefix, Some("response"))
-    } else {
-        (s, None)
-    };
-
-    let (ns, inner) = if let Some((prefix, rest)) = core.split_once("::\"")
-        && let Some(unquoted) = rest.strip_suffix('"')
-    {
-        let ns = if prefix == "Action" {
-            None
-        } else if let Some(stripped) = prefix.strip_suffix("::Action") {
-            (!stripped.is_empty()).then_some(stripped)
-        } else {
-            (!prefix.is_empty()).then_some(prefix)
-        };
-        (ns, unquoted)
-    } else {
-        let unquoted = core
-            .strip_prefix('"')
-            .and_then(|t| t.strip_suffix('"'))
-            .unwrap_or(core);
-        (None, unquoted)
-    };
-
-    let (base, suffix) = if outer_suffix.is_some() {
-        (inner, outer_suffix)
-    } else if let Some(b) = inner.strip_suffix("::request") {
-        (b, Some("request"))
-    } else if let Some(b) = inner.strip_suffix("::response") {
-        (b, Some("response"))
-    } else {
-        (inner, None)
-    };
-
-    ParsedActionSpec { ns, base, suffix }
-}
-
-fn action_spec_matches(env_action: &str, spec: &str) -> bool {
-    let spec_trimmed = spec.trim();
-    if spec_trimmed.is_empty() {
-        return false;
-    }
-    if env_action == spec_trimmed {
-        return true;
-    }
-    let env = parse_action_spec(env_action);
-    let sp = parse_action_spec(spec_trimmed);
-    if sp.base.is_empty() || env.base != sp.base {
-        return false;
-    }
-    let ns_ok = match (env.ns, sp.ns) {
-        (_, None) => true,
-        (Some(ens), Some(sns)) => ens == sns,
-        (None, Some(_)) => false,
-    };
-    if !ns_ok {
-        return false;
-    }
-    match (env.suffix, sp.suffix) {
-        (_, None) => true,
-        (Some(es), Some(ss)) => es == ss,
-        (None, Some(_)) => false,
-    }
-}
-
 fn event_sig_matches_spec(sig: &EventSignature, spec: &str) -> bool {
-    let spec_trimmed = spec.trim();
-    if spec_trimmed.is_empty() {
-        return false;
-    }
-    let full_action = if sig.namespace().is_empty() {
-        format!("\"{}\"", sig.action())
-    } else {
-        format!("{}::\"{}\"", sig.namespace().join("::"), sig.action())
-    };
-    let full_with_kind = format!("{full_action}::{}", sig.kind());
-    if spec_trimmed == full_action || spec_trimmed == full_with_kind || spec_trimmed == sig.action()
-    {
-        return true;
-    }
-    if let Some(before_kind) = spec_trimmed
-        .strip_suffix(sig.kind())
-        .and_then(|s| s.strip_suffix("::"))
-        && before_kind.ends_with('"')
-    {
-        return action_spec_matches(&full_action, before_kind);
-    }
-    action_spec_matches(&full_action, spec_trimmed)
-        || action_spec_matches(&full_with_kind, spec_trimmed)
+    action_parts_match_spec(sig.namespace(), sig.action(), sig.kind(), spec)
 }
 
 fn validate_quota_rule_actions(
@@ -11441,34 +11409,38 @@ when temporal {
 
     #[tokio::test]
     async fn p1_2_action_spec_suffixes_typo_rejection_output_ip_and_principal_prefix() {
-        // 1. action_spec_matches 兼容 Dogwood ::request / ::response 后缀与精确后缀匹配。
-        assert!(action_spec_matches(r#"App::Action::"Foo::request""#, "Foo"));
+        // 1. action_spec_matches 兼容外部 ::request / ::response 后缀、严格区分引号内字面名与命名空间边界。
+        assert!(action_spec_matches(r#"App::Action::"Foo"::request"#, "Foo"));
         assert!(action_spec_matches(
-            r#"App::Action::"Foo::response""#,
+            r#"App::Action::"Foo"::response"#,
             "Foo"
         ));
         assert!(action_spec_matches(
-            r#"App::Action::"Foo::request""#,
+            r#"Action::"Foo"::request"#,
             r#"Action::"Foo""#
         ));
-        assert!(action_spec_matches(
-            r#"App::Action::"Foo::response""#,
+        assert!(!action_spec_matches(
+            r#"App::Action::"Foo"::request"#,
             r#"Action::"Foo""#
         ));
-        assert!(action_spec_matches(
+        assert!(!action_spec_matches(
             r#"App::Action::"Foo::request""#,
+            r#"App::Action::"Foo"::request"#
+        ));
+        assert!(action_spec_matches(
+            r#"App::Action::"Foo"::request"#,
             r#"App::Action::"Foo""#
         ));
         assert!(!action_spec_matches(
-            r#"Other::Action::"Foo::request""#,
+            r#"Other::Action::"Foo"::request"#,
             r#"App::Action::"Foo""#
         ));
         assert!(action_spec_matches(
-            r#"App::Action::"Foo::request""#,
+            r#"App::Action::"Foo"::request"#,
             "Foo::request"
         ));
         assert!(!action_spec_matches(
-            r#"App::Action::"Foo::response""#,
+            r#"App::Action::"Foo"::response"#,
             "Foo::request"
         ));
         assert!(!action_spec_matches(
@@ -11476,11 +11448,11 @@ when temporal {
             "Foo::request"
         ));
         assert!(action_spec_matches(
-            r#"App::Action::"Foo::request""#,
+            r#"App::Action::"Foo"::request"#,
             r#"App::Action::"Foo"::request"#
         ));
         assert!(!action_spec_matches(
-            r#"App::Action::"Foo::response""#,
+            r#"App::Action::"Foo"::response"#,
             r#"App::Action::"Foo"::request"#
         ));
 
@@ -13187,7 +13159,7 @@ coder = ["reviewer"]
 reviewer = []
 
 [[agents]]
-id = "paseo-grimsel-*"
+id = "sandbox-agent-*"
 roles = ["coder"]
 require_delegation = false
 
@@ -13196,7 +13168,7 @@ id = "oh-agent-server-*"
 roles = ["coder"]
 
 [[agents]]
-id = "paseo-grimsel-override"
+id = "sandbox-agent-override"
 roles = ["reviewer"]
 endpoint = "override.internal:8443"
 require_delegation = true
@@ -13237,7 +13209,7 @@ max_bits = 8.0
 
         // Direct roles table excludes wildcard fallback agents completely.
         let direct_map = reg.direct_roles_by_agent();
-        assert!(!direct_map.contains_key("paseo-grimsel-*"));
+        assert!(!direct_map.contains_key("sandbox-agent-*"));
         assert!(!direct_map.contains_key("oh-agent-server-*"));
         assert_eq!(
             direct_map.get("agent-senior-1"),
@@ -13246,12 +13218,12 @@ max_bits = 8.0
 
         // 2. Wildcard fallback matching: grants effective_roles + role edges, NEVER direct_roles.
         let wc_resolved = reg
-            .resolve_agent("paseo-grimsel-demo", None)
+            .resolve_agent("sandbox-agent-demo", None)
             .expect("wildcard agent must resolve");
         assert_eq!(
             wc_resolved.match_kind,
             AgentMatchKind::WildcardFallback {
-                matched_patterns: vec!["paseo-grimsel-*".to_string()]
+                matched_patterns: vec!["sandbox-agent-*".to_string()]
             }
         );
         assert!(
@@ -13270,7 +13242,7 @@ max_bits = 8.0
 
         // 3. Exact-ID override supersedes wildcard pattern and preserves direct_roles.
         let exact_override = reg
-            .resolve_agent("paseo-grimsel-override", None)
+            .resolve_agent("sandbox-agent-override", None)
             .expect("exact override must resolve");
         assert_eq!(exact_override.match_kind, AgentMatchKind::Exact);
         assert_eq!(
@@ -13318,7 +13290,7 @@ max_bits = 8.0
         let doc1 = concat!(
             "// Doc 1: wildcard + role chain permits\n",
             "@id(\"wc_allow_read\")\n",
-            "permit(principal == Box::Agent::\"paseo-grimsel-demo\", action == Box::Action::\"fs:read\", resource);\n",
+            "permit(principal == Box::Agent::\"sandbox-agent-demo\", action == Box::Action::\"fs:read\", resource);\n",
             "@id(\"senior_allow_read\")\n",
             "permit(principal in Box::Role::\"senior-coder\", action == Box::Action::\"fs:read\", resource);\n",
         );
@@ -13352,11 +13324,11 @@ max_bits = 8.0
         let mut findings = check_policy_registry_consistency_findings(&bundle, &reg);
         annotate_findings_with_document_spans(&mut findings, &spans);
 
-        // Zero findings for wildcard agent `paseo-grimsel-demo` or declared chain `senior-coder`.
+        // Zero findings for wildcard agent `sandbox-agent-demo` or declared chain `senior-coder`.
         assert!(
             !findings
                 .iter()
-                .any(|f| f.message.contains("paseo-grimsel-demo")
+                .any(|f| f.message.contains("sandbox-agent-demo")
                     || f.message.contains("senior-coder")),
             "wildcard agent and declared role chain must produce zero findings: {findings:?}"
         );
@@ -13386,7 +13358,7 @@ max_bits = 8.0
             !perim_rep
                 .violations
                 .iter()
-                .any(|v| v.message.contains("paseo-grimsel-demo")),
+                .any(|v| v.message.contains("sandbox-agent-demo")),
             "wildcard agent must not produce perimeter violation: {perim_rep}"
         );
         for expected_token in ["unknown-rogue", "ghost-role"] {

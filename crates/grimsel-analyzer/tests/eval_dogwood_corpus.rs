@@ -25,6 +25,7 @@
 //!   `docs/benchmarks/dogwood-corpus.json` relative to the `grimsel-analyzer` workspace root.
 
 #![recursion_limit = "256"]
+#![allow(clippy::type_complexity)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -235,7 +236,7 @@ impl PathScrubber {
             pairs.push((home, "<HOME>"));
         }
         // Sort longest-first so specific roots are scrubbed before generic HOME prefix.
-        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
         pairs.dedup_by(|a, b| a.0 == b.0);
         Self {
             replacements: pairs,
@@ -3889,7 +3890,7 @@ async fn eval_single_stage3_sample(
     let tot_timing = TimingStats::from_samples(tot_samples, tot_counts);
 
     if total_samples >= 20
-        && (sample_ord % 10 == 0
+        && (sample_ord.is_multiple_of(10)
             || tot_timing.median_ms >= 500.0
             || sample_ord + 1 == total_samples)
     {

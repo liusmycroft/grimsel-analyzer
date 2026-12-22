@@ -9224,6 +9224,7 @@ mod tests {
                 side_field_sorts: BTreeMap::new(),
             }],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -9513,6 +9514,7 @@ mod tests {
         let universe = EventUniverse {
             signatures: vec![sig.clone()],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![
                 vec![vec!["callerPrincipal".to_string()]],
@@ -9627,6 +9629,7 @@ mod tests {
                 side_field_sorts: BTreeMap::new(),
             }],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![vec![vec!["pk0".to_string()]], vec![vec!["pk1".to_string()]]],
             side_unlogged_isolation: vec![false, false],
@@ -9923,6 +9926,7 @@ mod tests {
         let univ = EventUniverse {
             signatures: vec![start_sig.clone(), go_sig.clone()],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![1],
             side_partition_keys: vec![Vec::new(), Vec::new()],
             side_unlogged_isolation: vec![false, false],
@@ -10451,6 +10455,7 @@ mod tests {
         let mut univ = EventUniverse {
             signatures: vec![sig_int.clone()],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new(), Vec::new()],
             side_unlogged_isolation: vec![false, false],

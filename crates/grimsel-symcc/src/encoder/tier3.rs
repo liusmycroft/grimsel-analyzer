@@ -172,9 +172,9 @@ pub fn encode_tier3_bounded(
             .all(|&(b, _)| b.lowered().partition_keys() == bundle.lowered().partition_keys());
         let all_pks_scalar_tracked = !bundle_pks.is_empty()
             && bundle_pks.iter().all(|pk| {
-                let Some(tracked_sort) = universe.tracked_fields.get(pk) else {
+                if !universe.tracked_fields.contains_key(pk) {
                     return false;
-                };
+                }
                 universe.signatures.iter().all(|s| {
                     if !s.side_valid.get(side_idx).copied().unwrap_or(false) {
                         return true;
@@ -185,9 +185,7 @@ pub fn encode_tier3_bounded(
                     s.side_field_sorts
                         .get(&side_idx)
                         .and_then(|m| m.get(pk))
-                        .is_some_and(|ss| {
-                            std::mem::discriminant(ss) == std::mem::discriminant(tracked_sort)
-                        })
+                        .is_some_and(|ss| universe.has_tracked_typed_field(pk, ss.tag()))
                 })
             });
         let use_global_localized = bundle.engine_mode() == EngineMode::Global
@@ -823,7 +821,7 @@ impl<'a> Tier3SideCx<'a> {
         let mut conds = vec![self.vis[i].clone(), head_eq];
         let mut new_binds: BTreeMap<String, SymVal> = BTreeMap::new();
         for arg in &p.args {
-            let fval = slot.field_val(&arg.field_path());
+            let fval = slot.field_val_for_sig(sig, &arg.field_path());
             if fval.is_statically_absent() {
                 return SymRow {
                     guard: "false".to_string(),

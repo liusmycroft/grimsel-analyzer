@@ -1077,7 +1077,7 @@ async fn shipped_and_example_packs_pass_validate_and_perimeter_under_default_par
     let wc_policy_path = tmp_dir.join("wildcard_agent.dw");
     std::fs::write(
         &wc_policy_path,
-        r#"permit(principal == Box::Agent::"paseo-grimsel-demo", action == Box::Action::"fs:read", resource);"#,
+        r#"permit(principal == Box::Agent::"oh-sb-demo", action == Box::Action::"fs:read", resource);"#,
     )
     .expect("write wildcard policy");
     let cli_wc = Cli::try_parse_from([
@@ -1095,7 +1095,7 @@ async fn shipped_and_example_packs_pass_validate_and_perimeter_under_default_par
     let (wc_code, wc_stdout) = execute(cli_wc).await.expect("wildcard validate");
     assert_eq!(
         wc_code, EXIT_OK,
-        "wildcard fallback agent `paseo-grimsel-demo` must pass with 0 findings: {wc_stdout}"
+        "wildcard fallback agent `oh-sb-demo` must pass with 0 findings: {wc_stdout}"
     );
 
     let rogue_policy_path = tmp_dir.join("rogue_agent.dw");

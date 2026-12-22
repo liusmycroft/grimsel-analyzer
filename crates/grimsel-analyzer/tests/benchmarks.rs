@@ -5,6 +5,12 @@
 //! 结果自动导出 `docs/benchmarks/benchmarks.json` 与 `docs/benchmarks/benchmarks.md`。
 //! 运行方式：`cargo test --release -p grimsel-analyzer --test benchmarks -- --ignored --nocapture`。
 
+#![allow(
+    clippy::enum_variant_names,
+    clippy::reversed_empty_ranges,
+    clippy::type_complexity
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -673,7 +679,7 @@ fn read_proc_status_kib(key: &str) -> Option<u64> {
     let text = fs::read_to_string("/proc/self/status").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(key) {
-            let num = rest.trim().split_whitespace().next()?;
+            let num = rest.split_whitespace().next()?;
             return num.parse::<u64>().ok();
         }
     }
@@ -1001,7 +1007,7 @@ fn read_memory_total_mib() -> Option<u64> {
     let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kib = rest.trim().split_whitespace().next()?.parse::<u64>().ok()?;
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
             return Some(kib / 1024);
         }
     }
@@ -3236,7 +3242,7 @@ fn parse_defect_warning_structured(
     } else if let Some(k) = parsed_history_bound {
         format!("tier3-bounded-k({k})")
     } else if let Some(cert) = matched_env_cert.as_ref() {
-        serde_json::to_value(&cert.tier)
+        serde_json::to_value(cert.tier)
             .ok()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".into())

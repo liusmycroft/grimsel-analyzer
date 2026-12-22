@@ -27,6 +27,8 @@
 //! Full release benchmark (writes `docs/benchmarks/ceiling-runtime.json` or `$GRIMSEL_CEILING_RUNTIME_OUT`):
 //!   `cargo test --frozen --release -p grimsel-analyzer --test eval_ceiling_runtime -- --ignored --exact eval_ceiling_runtime_full_and_export_json --nocapture`
 
+#![allow(clippy::collapsible_if, clippy::too_many_arguments)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};

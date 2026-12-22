@@ -4894,11 +4894,7 @@ async fn run_f4_decision_mode_decimal_rhai_and_perimeter(opts: FamilyRunOpts) ->
                 rep.record_proof_scope(sc);
             }
         }
-        let found_kinds: Vec<DefectKind> = fd_g
-            .into_iter()
-            .chain(fd_br.into_iter())
-            .map(|f| f.kind)
-            .collect();
+        let found_kinds: Vec<DefectKind> = fd_g.into_iter().chain(fd_br).map(|f| f.kind).collect();
         for expected in [
             DefectKind::UnsatisfiableTemporalGuard,
             DefectKind::RedundantTemporalGuard,

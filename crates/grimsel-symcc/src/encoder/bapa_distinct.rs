@@ -1821,6 +1821,7 @@ fn empty_bapa_meta(
             sig_var: "0".to_string(),
             fixed_sig: Some(0),
             fields: BTreeMap::new(),
+            typed_fields: BTreeMap::new(),
         },
         cur_key_query_var: None,
         cur_key_active_var: "false".to_string(),
@@ -2137,13 +2138,14 @@ pub fn encode_bapa_distinct(
             config.mirror,
             &active_expr,
         );
+        let tpl_sig = universe.signatures.get(sig_idx);
         if let Some(atoms) = plan.non_key_atoms_by_sig.get(&sig_idx) {
             for (bit, atom) in atoms.iter().enumerate() {
                 if bit >= 64 {
                     continue;
                 }
                 let want_true = (mask & (1u64 << bit)) != 0;
-                let a_expr = eval_non_key_atom_on_slot(&tpl, atom, sides, em);
+                let a_expr = eval_non_key_atom_on_slot(&tpl, tpl_sig, atom, sides, em);
                 let req = if want_true {
                     a_expr
                 } else {
@@ -2153,7 +2155,10 @@ pub fn encode_bapa_distinct(
             }
         }
         if let Some(kpath) = plan.key_field_by_sig.get(&sig_idx) {
-            let kpres = tpl.field_val(kpath).pres;
+            let kpres = tpl_sig
+                .map(|s| tpl.field_val_for_sig(s, kpath))
+                .unwrap_or_else(SymVal::absent)
+                .pres;
             if has_key_field {
                 if kpres != "true" {
                     em.assert(format!("(=> {active_expr} {kpres})"));
@@ -2187,8 +2192,8 @@ pub fn encode_bapa_distinct(
             template_active_vars.get(&(sig_idx, mask, false)),
         ) {
             let mut copy_eqs = Vec::new();
-            for (path, fv_t) in &tpl_true.fields {
-                if let Some(fv_f) = tpl_false.fields.get(path) {
+            for (path, sort_tag, fv_t) in tpl_true.iter_typed_fields() {
+                if let Some(fv_f) = tpl_false.field_var_for_sort(path, sort_tag) {
                     copy_eqs.push(format!("(= {} {})", fv_t.pres_var, fv_f.pres_var));
                     copy_eqs.push(format!("(= {} {})", fv_t.val_var, fv_f.val_var));
                     if let (Some(ty_t), Some(ty_f)) = (&fv_t.ty_var, &fv_f.ty_var) {
@@ -2573,7 +2578,11 @@ fn build_current_step_key(
         if is_sig == "false" {
             continue;
         }
-        let fv = current_slot.field_val(kpath);
+        let fv = universe
+            .signatures
+            .get(sig_id)
+            .map(|sig| current_slot.field_val_for_sig(sig, kpath))
+            .unwrap_or_else(SymVal::absent);
         if !fv.is_statically_absent() {
             keyed_sigs.push((is_sig, fv));
         }
@@ -2820,14 +2829,19 @@ fn compile_const_term(
 
 fn eval_non_key_atom_on_slot(
     slot: &SymEventSlot,
+    sig: Option<&EventSigInfo>,
     atom: &BapaNonKeyAtom,
     sides: &[(&CompiledDogwoodBundle, &CedarBridge)],
     em: &mut SmtEmitter,
 ) -> String {
+    let resolve = |path: &[String]| -> SymVal {
+        sig.map(|s| slot.field_val_for_sig(s, path))
+            .unwrap_or_else(SymVal::absent)
+    };
     match atom {
-        BapaNonKeyAtom::FieldPresent(path) => slot.field_val(path).pres,
+        BapaNonKeyAtom::FieldPresent(path) => resolve(path).pres,
         BapaNonKeyAtom::FieldEq { path, value } => {
-            let fval = slot.field_val(path);
+            let fval = resolve(path);
             let expected = compile_const_term(value, sides, em);
             match sym_dom_eq_checked(&expected, &fval) {
                 Some(eq) => eq,
@@ -3556,7 +3570,7 @@ impl<'a> BapaSideCx<'a> {
                 ));
                 return "false".to_string();
             }
-            let fval = self.current_slot.field_val(&path);
+            let fval = self.current_slot.field_val_for_sig(sig, &path);
             if fval.is_statically_absent() {
                 return "false".to_string();
             }
@@ -3932,7 +3946,10 @@ fn decode_cur_key_entity_ty(
     let Some(kpath) = meta.plan.key_field_by_sig.get(&cur_sig_id) else {
         return Ok(None);
     };
-    let Some(fv) = meta.current_slot.fields.get(kpath) else {
+    let Some(fv) = meta
+        .current_slot
+        .field_var_for_sort(kpath, crate::encoder::TemporalSortTag::Entity)
+    else {
         return Ok(None);
     };
     if !try_read_bool(extracted, &fv.pres_var)? {
@@ -4199,6 +4216,7 @@ mod tests {
         EventUniverse {
             signatures: Vec::new(),
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -4265,6 +4283,7 @@ mod tests {
             sig_var: "0".to_string(),
             fixed_sig: Some(0),
             fields: BTreeMap::new(),
+            typed_fields: BTreeMap::new(),
         };
         let named_index = BTreeMap::new();
         let unkeyed = BTreeMap::new();
@@ -4391,6 +4410,7 @@ mod tests {
             sig_var: "0".to_string(),
             fixed_sig: Some(0),
             fields: BTreeMap::new(),
+            typed_fields: BTreeMap::new(),
         };
         let named_index = BTreeMap::new();
         let unkeyed = BTreeMap::new();
@@ -4446,6 +4466,7 @@ mod tests {
                 make_entity_sig(1, "B", vec!["Ns2::User".to_string()]),
             ],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -4537,6 +4558,7 @@ mod tests {
             sig_var: "0".to_string(),
             fixed_sig: Some(0),
             fields: cur_fields,
+            typed_fields: BTreeMap::new(),
         };
         reuse_meta.cur_key_active_var = "true".to_string();
         reuse_meta.cur_key_query_var = Some("cur_kq".to_string());
@@ -4594,6 +4616,7 @@ mod tests {
                 side_field_sorts: BTreeMap::new(),
             }],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -4768,6 +4791,7 @@ mod tests {
                 make_entity_sig(1, "B", vec!["Ns2::User".to_string()]),
             ],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -4780,6 +4804,7 @@ mod tests {
                 make_entity_sig(1, "B", vec!["Ns1::User".to_string()]),
             ],
             tracked_fields: BTreeMap::new(),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: Vec::new(),
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],
@@ -4971,6 +4996,7 @@ mod tests {
                 side_field_sorts: BTreeMap::new(),
             }],
             tracked_fields: BTreeMap::from([(kpath.clone(), TemporalSort::String)]),
+            tracked_typed_fields: BTreeMap::new(),
             current_decision_sigs: vec![0],
             side_partition_keys: vec![Vec::new()],
             side_unlogged_isolation: vec![false],

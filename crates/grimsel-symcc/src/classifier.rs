@@ -3109,6 +3109,7 @@ fn check_local_scalar_term(
 fn classify_mem0_side(
     bundle: &CompiledDogwoodBundle,
     polarities: &BTreeMap<String, LeafPolarity>,
+    active_leaf_ids: Option<&BTreeSet<String>>,
     has_partition_keys: bool,
     config: &AnalysisConfig,
     side_label: &str,
@@ -3153,6 +3154,9 @@ fn classify_mem0_side(
 
     let mut total_m = 0usize;
     for (leaf_id, cond) in leaf_pairs {
+        if active_leaf_ids.is_some_and(|active| !active.contains(leaf_id)) {
+            continue;
+        }
         let base_pol = polarities.get(leaf_id).copied().unwrap_or_default();
         let pol = if error_guarded.contains(leaf_id) {
             if base_pol != LeafPolarity::both() {
@@ -3197,6 +3201,19 @@ pub fn classify_mem0_single(
     config: &AnalysisConfig,
     k_cap: usize,
 ) -> std::result::Result<Mem0Classification, Mem0RejectReason> {
+    classify_mem0_single_filtered(bundle, polarities, None, has_partition_keys, config, k_cap)
+}
+
+/// Classifies a single-bundle query into $\mathcal{F}_{\rm mem0}$ restricted to `active_leaf_ids`
+/// (leaves actually present in the target `RequestEnv` context).
+pub fn classify_mem0_single_filtered(
+    bundle: &CompiledDogwoodBundle,
+    polarities: &BTreeMap<String, LeafPolarity>,
+    active_leaf_ids: Option<&BTreeSet<String>>,
+    has_partition_keys: bool,
+    config: &AnalysisConfig,
+    k_cap: usize,
+) -> std::result::Result<Mem0Classification, Mem0RejectReason> {
     if config.tier2.platform_contract.is_any_enabled() {
         return Err(Mem0RejectReason::PlatformContractBreaksDeletionClosure);
     }
@@ -3204,6 +3221,7 @@ pub fn classify_mem0_single(
     let m = classify_mem0_side(
         bundle,
         polarities,
+        active_leaf_ids,
         has_partition_keys,
         config,
         "single",
@@ -3241,12 +3259,59 @@ pub fn classify_mem0_pair(
     config: &AnalysisConfig,
     k_cap: usize,
 ) -> std::result::Result<Mem0Classification, Mem0RejectReason> {
+    classify_mem0_pair_filtered(
+        lhs,
+        rhs,
+        lhs_pols,
+        rhs_pols,
+        None,
+        None,
+        lhs_has_pks,
+        rhs_has_pks,
+        schedule,
+        config,
+        k_cap,
+    )
+}
+
+/// Classifies a dual-bundle comparison query into $\mathcal{F}_{\rm mem0}$ restricted to
+/// per-side active leaf sets (`lhs_active_ids` / `rhs_active_ids`) present in the target `RequestEnv`.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_mem0_pair_filtered(
+    lhs: &CompiledDogwoodBundle,
+    rhs: &CompiledDogwoodBundle,
+    lhs_pols: &BTreeMap<String, LeafPolarity>,
+    rhs_pols: &BTreeMap<String, LeafPolarity>,
+    lhs_active_ids: Option<&BTreeSet<String>>,
+    rhs_active_ids: Option<&BTreeSet<String>>,
+    lhs_has_pks: bool,
+    rhs_has_pks: bool,
+    schedule: DeploymentSchedule,
+    config: &AnalysisConfig,
+    k_cap: usize,
+) -> std::result::Result<Mem0Classification, Mem0RejectReason> {
     if config.tier2.platform_contract.is_any_enabled() {
         return Err(Mem0RejectReason::PlatformContractBreaksDeletionClosure);
     }
     let mut notes = Vec::new();
-    let m_lhs = classify_mem0_side(lhs, lhs_pols, lhs_has_pks, config, "lhs", &mut notes)?;
-    let m_rhs = classify_mem0_side(rhs, rhs_pols, rhs_has_pks, config, "rhs", &mut notes)?;
+    let m_lhs = classify_mem0_side(
+        lhs,
+        lhs_pols,
+        lhs_active_ids,
+        lhs_has_pks,
+        config,
+        "lhs",
+        &mut notes,
+    )?;
+    let m_rhs = classify_mem0_side(
+        rhs,
+        rhs_pols,
+        rhs_active_ids,
+        rhs_has_pks,
+        config,
+        "rhs",
+        &mut notes,
+    )?;
     let m_total = m_lhs
         .checked_add(m_rhs)
         .ok_or(Mem0RejectReason::ExceedsCap)?;
