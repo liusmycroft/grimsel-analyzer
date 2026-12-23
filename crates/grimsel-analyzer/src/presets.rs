@@ -331,7 +331,8 @@ type McpCallInput = {
 // The reply on the `output` of an `mcp:call` or per-tool MCP response event.
 type McpCallOutput = {
   outcome?: String,
-  content_sha256?: String
+  content_sha256?: String,
+  scope?: String
 };
 
 // One action with a typed context, for EVERY MCP method, NOT one generated action per
@@ -996,6 +997,7 @@ mod tests {
         assert!(actions.contains("scoped_channels: Set<String>"));
         assert!(actions.contains("scoped_pair_matched: Bool"));
         assert!(actions.contains("type McpCallOutput ="));
+        assert!(actions.contains("scope?: String"));
         assert!(actions.contains("output?: McpCallOutput"));
         assert!(actions.contains(r#"action "operation:review_status""#));
         assert!(actions.contains("payload_conf_classes: Set<String>"));

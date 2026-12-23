@@ -478,6 +478,110 @@ async fn dbox_ctx_scoped_targets_channels_and_mcp_call_output_end_to_end() {
 }
 
 #[tokio::test]
+async fn mcp_call_output_scope_per_tool_since_exact_solving() {
+    use grimsel_symcc::{WitnessStatus, check_always_denies};
+
+    let (actions_src, _) = grimsel_schema_snapshot();
+    assert!(
+        actions_src.contains("type McpCallOutput =") && actions_src.contains("scope?: String"),
+        "embedded McpCallOutput must declare optional scope?: String"
+    );
+
+    let extra = r#"
+        namespace scoped_mcp {
+            type CheckInput = {
+                target: String,
+            };
+            action "verify_scope" appliesTo {
+                principal: Box::Agent,
+                resource: Box::Resource,
+                context: { input: CheckInput, output?: Box::McpCallOutput, dbox?: Box::DboxCtx }
+            };
+            type ExecuteInput = {
+                scope: String,
+            };
+            action "execute_scoped" appliesTo {
+                principal: Box::Agent,
+                resource: Box::Resource,
+                context: { input: ExecuteInput, output?: Box::McpCallOutput, dbox?: Box::DboxCtx }
+            };
+        }
+    "#;
+    let pol_schema = compose_with_extra_namespaces(extra);
+    let svc_schema = build_service_schema();
+    let cfg = AnalysisConfig::default();
+
+    // 1. Reachable matching scope: requiring `output.scope: context.input.scope` via `since`
+    //    while disallowing only `"staging"` responses allows `"prod"` -> VerifiedReplay Counterexample.
+    let sat_policy = r#"
+        permit (principal is Box::Agent, action == scoped_mcp::Action::"execute_scoped", resource is Box::Resource)
+        when {
+            context.input.scope == "prod" &&
+            temporal {
+                (!(scoped_mcp::Action::"verify_scope"::error{})
+                since within 5m
+                scoped_mcp::Action::"verify_scope"::response{
+                    output.outcome: "passed",
+                    output.scope: context.input.scope
+                })
+                && !(formerly within 5m scoped_mcp::Action::"verify_scope"::response{
+                    output.scope: "staging"
+                })
+            }
+        };
+    "#;
+    let sat_bundle = CompiledDogwoodBundle::from_source(sat_policy, &svc_schema, &pol_schema, &cfg)
+        .expect("compile sat output.scope policy");
+    let sat_out = check_always_denies(&sat_bundle, &cfg)
+        .await
+        .expect("check_always_denies on matching output.scope");
+    assert!(
+        matches!(
+            &sat_out,
+            CheckOutcome::Counterexample { witness } if witness.status == WitnessStatus::VerifiedReplay
+        ),
+        "matching output.scope since policy must yield VerifiedReplay Counterexample, got {sat_out:?}"
+    );
+
+    // 2. Unsatisfiable mismatched scope: `context.input.scope == "staging"` requires a recent
+    //    `verify_scope::response` with `output.scope: "staging"`, which directly contradicts the
+    //    negated `"staging"` scope guard -> unbounded Tier2ExactDecidable Proved.
+    let unsat_policy = r#"
+        permit (principal is Box::Agent, action == scoped_mcp::Action::"execute_scoped", resource is Box::Resource)
+        when {
+            context.input.scope == "staging" &&
+            temporal {
+                (!(scoped_mcp::Action::"verify_scope"::error{})
+                since within 5m
+                scoped_mcp::Action::"verify_scope"::response{
+                    output.outcome: "passed",
+                    output.scope: context.input.scope
+                })
+                && !(formerly within 5m scoped_mcp::Action::"verify_scope"::response{
+                    output.scope: "staging"
+                })
+            }
+        };
+    "#;
+    let unsat_bundle =
+        CompiledDogwoodBundle::from_source(unsat_policy, &svc_schema, &pol_schema, &cfg)
+            .expect("compile unsat output.scope policy");
+    let unsat_out = check_always_denies(&unsat_bundle, &cfg)
+        .await
+        .expect("check_always_denies on mismatched output.scope");
+    assert!(
+        matches!(
+            &unsat_out,
+            CheckOutcome::Proved { scope }
+                if scope.is_unbounded_global_proof()
+                    && scope.tier_used == TierLevel::Tier2ExactDecidable
+                    && matches!(scope.bound_certificate, Some(BoundCertificate::SmallTraceMem0 { .. }))
+        ),
+        "mismatched output.scope since policy must be unbounded Tier2ExactDecidable Proved, got {unsat_out:?}"
+    );
+}
+
+#[tokio::test]
 async fn synthetic_200_tool_mcp_schema_validate_perimeter_and_no_new_access_benchmark() {
     let servers = [
         "orders_mcp",
