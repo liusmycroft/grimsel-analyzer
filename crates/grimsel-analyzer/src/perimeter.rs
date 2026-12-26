@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use cedar_policy::{Effect, EntityUid, Policy, PolicyId};
+use cedar_policy::{Effect, EntityId, EntityTypeName, EntityUid, Policy, PolicyId};
 use cedar_policy_core::ast::{
     ActionConstraint, BinaryOp, EntityReference, Expr, ExprKind, Literal, Pattern, PatternElem,
     Policy as CorePolicy, PrincipalOrResourceConstraint, Var,
@@ -16,14 +16,19 @@ use cedar_policy_symcc::term_type::TermType;
 use cedar_policy_symcc::type_abbrevs::{Attr, ExtType, OrdPattern};
 use cedar_policy_symcc::{SymEnv, term_factory};
 use dogwood_language::{EventSignature, ParsedPolicySet};
+use grimsel_symcc::sexpr::{
+    TopLevelItem, decode_smt_string, encode_smt_string, index_cedar_items_with_schema,
+    rename_cedar_block,
+};
 use grimsel_symcc::{
-    AnalysisConfig, BoundCertificate, CheckOutcome, CompiledDogwoodBundle, CompiledEnvBundle,
-    CustomEnvQuery, DecisionKind, DecisionMode, DeploymentSchedule, EnvCustomQuerySession,
-    EnvQueryMode, Error, FlowQuerySpec, ProofScope, ProviderModelTier, QuotaRaceQuerySpec,
-    RequestEnvSummary, Result, TierLevel, TraceWitness, action_parts_match_spec,
-    action_spec_matches, check_always_denies, check_equivalent, solve_cross_partition_bleed,
-    solve_env_custom_query, solve_env_custom_query_with_session, solve_flow_perimeter_query,
-    solve_quota_race_query,
+    AnalysisConfig, BoundCertificate, CheckOutcome, CompiledBaseScript, CompiledDogwoodBundle,
+    CompiledEnvBundle, CustomEnvQuery, Cvc5ProcessConfig, DecisionKind, DecisionMode,
+    DeploymentSchedule, EnvCustomQuerySession, EnvQueryMode, Error, FlowQuerySpec,
+    JoinedProxySolver, ProofScope, ProviderModelTier, ProxyCheckResult, QuotaRaceQuerySpec,
+    RequestEnvSummary, Result, SmtFrame, TierLevel, TraceWitness, action_parts_match_spec,
+    action_spec_matches, capture_cedar_block, check_always_denies, check_equivalent,
+    solve_cross_partition_bleed, solve_env_custom_query, solve_env_custom_query_with_session,
+    solve_flow_perimeter_query, solve_quota_race_query,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -327,6 +332,10 @@ pub const DEFAULT_BUNDLE_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_BUNDLE_AUDIT_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_BUNDLE_HEARTBEAT_TTL_SECS: u64 = 60;
 pub const DEFAULT_BUNDLE_POLICY_HISTORY_LIMIT: usize = 50;
+pub const MIN_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 100;
+pub const DEFAULT_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_PRIVATE_SUSPEND_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_MAX_SEALED_CONTEXT_BYTES: usize = 64 * 1024 * 1024;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -385,6 +394,12 @@ pub struct BundleRuntimeControls {
     pub heartbeat_ttl_secs: u64,
     /// Maximum historical bundle versions retained for rollback (`>= 1`).
     pub policy_history_limit: usize,
+    /// Optional suspend confirmation barrier timeout in milliseconds (`100..=60_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_suspend_timeout_ms: Option<u64>,
+    /// Optional maximum sealed context raw ciphertext payload in bytes (`1..=67_108_864`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sealed_context_bytes: Option<usize>,
     /// Forward-compatible capture of any additional runtime control parameters.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -407,6 +422,8 @@ impl Default for BundleRuntimeControls {
             audit_retention_days: DEFAULT_BUNDLE_AUDIT_RETENTION_DAYS,
             heartbeat_ttl_secs: DEFAULT_BUNDLE_HEARTBEAT_TTL_SECS,
             policy_history_limit: DEFAULT_BUNDLE_POLICY_HISTORY_LIMIT,
+            private_suspend_timeout_ms: None,
+            max_sealed_context_bytes: None,
             extra: BTreeMap::new(),
         }
     }
@@ -434,6 +451,8 @@ impl BundleRuntimeControls {
         "audit_retention_days",
         "heartbeat_ttl_secs",
         "policy_history_limit",
+        "private_suspend_timeout_ms",
+        "max_sealed_context_bytes",
     ];
 
     /// Cross-validates runtime controls identically to Grimsel's runtime validator.
@@ -468,6 +487,20 @@ impl BundleRuntimeControls {
         }
         if self.policy_history_limit == 0 {
             return Err("runtime_controls.policy_history_limit must be greater than 0".to_string());
+        }
+        if let Some(ms) = self.private_suspend_timeout_ms
+            && !(MIN_PRIVATE_SUSPEND_TIMEOUT_MS..=MAX_PRIVATE_SUSPEND_TIMEOUT_MS).contains(&ms)
+        {
+            return Err(format!(
+                "runtime_controls.private_suspend_timeout_ms ({ms}) must be within {MIN_PRIVATE_SUSPEND_TIMEOUT_MS}..={MAX_PRIVATE_SUSPEND_TIMEOUT_MS}"
+            ));
+        }
+        if let Some(sz) = self.max_sealed_context_bytes
+            && !(1..=DEFAULT_MAX_SEALED_CONTEXT_BYTES).contains(&sz)
+        {
+            return Err(format!(
+                "runtime_controls.max_sealed_context_bytes ({sz}) must be within 1..={DEFAULT_MAX_SEALED_CONTEXT_BYTES}"
+            ));
         }
         match (self.egress_budget_max_bytes, self.egress_budget_window_secs) {
             (Some(_), Some(budget_win)) => {
@@ -536,9 +569,19 @@ impl BundleFieldImpactSummary {
                 "registry.agents.roles",
                 "registry.agents.workspace",
                 "registry.agents.workspaces",
+                "registry.agents.endpoint",
+                "registry.agents.plane",
+                "registry.agents.external_egress",
                 "registry.resources.id",
                 "registry.resources.enabled",
+                "registry.resources.match",
                 "registry.resources.tags",
+                "registry.resources.shared",
+                "registry.resources.exclusive_private",
+                "registry.resources.private_wipeable",
+                "registry.resources.private_endpoint",
+                "registry.resources.workspace",
+                "registry.resources.workspaces",
                 "documents.bindings",
                 "runtime_controls.risk_threshold",
                 "runtime_controls.retention_secs",
@@ -549,11 +592,8 @@ impl BundleFieldImpactSummary {
             .collect(),
             retained_metadata_fields: [
                 "registry.agents.description",
-                "registry.agents.endpoint",
                 "registry.agents.require_delegation",
                 "registry.resources.description",
-                "registry.resources.match",
-                "registry.resources.shared",
                 "registry.resources.write_methods",
                 "registry.resources.read_methods",
                 "registry.resources.enum_values",
@@ -572,6 +612,8 @@ impl BundleFieldImpactSummary {
                 "runtime_controls.audit_retention_days",
                 "runtime_controls.heartbeat_ttl_secs",
                 "runtime_controls.policy_history_limit",
+                "runtime_controls.private_suspend_timeout_ms",
+                "runtime_controls.max_sealed_context_bytes",
             ]
             .into_iter()
             .map(str::to_string)
@@ -599,6 +641,16 @@ impl RegistryEndpointSpec {
     }
 }
 
+/// Explicit execution plane declaration for an agent entry in the dual-plane isolation model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryAgentPlane {
+    /// External/public plane agent (`external_egress = true`).
+    Public,
+    /// Exclusive private plane agent (`external_egress = false`).
+    Private,
+}
+
 /// Full agent entry from World Registry metadata (`[[agents]]`) preserved through canonical
 /// equality, digest comparison, and exact-first + wildcard agent resolution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +670,10 @@ pub struct RegistryAgentEntry {
     pub endpoint: Option<RegistryEndpointSpec>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_delegation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<RegistryAgentPlane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_egress: Option<bool>,
 }
 
 impl RegistryAgentEntry {
@@ -699,6 +755,16 @@ pub struct RegistryResourceEntry {
     pub max_enum_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bits: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_private: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_wipeable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_endpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
 }
 
 impl Default for RegistryResourceEntry {
@@ -715,6 +781,11 @@ impl Default for RegistryResourceEntry {
             enum_values: Vec::new(),
             max_enum_size: None,
             max_bits: None,
+            exclusive_private: false,
+            private_wipeable: false,
+            private_endpoint: false,
+            workspace: None,
+            workspaces: Vec::new(),
         }
     }
 }
@@ -1016,6 +1087,8 @@ impl RegistryConsistencyConfig {
             res.tags.dedup();
             res.matchers.sort();
             res.matchers.dedup();
+            res.workspaces.sort();
+            res.workspaces.dedup();
             if let Some(bits) = res.max_bits {
                 res.max_bits = Some(normalize_zero_f64(bits));
             }
@@ -1440,6 +1513,17 @@ impl RegistryConsistencyConfig {
             || !self.declared_conf_classes.is_empty()
             || !self.declared_integ_classes.is_empty()
     }
+
+    /// Returns `true` when any agent declares `plane`/`external_egress` or any enabled resource
+    /// enables `exclusive_private`, `private_wipeable`, or `private_endpoint`.
+    pub fn has_private_plane_declarations(&self) -> bool {
+        self.agents
+            .iter()
+            .any(|a| a.plane.is_some() || a.external_egress.is_some())
+            || self.resources.iter().any(|r| {
+                r.enabled && (r.exclusive_private || r.private_wipeable || r.private_endpoint)
+            })
+    }
 }
 
 /// 网络与 Provider 外联周界配置（$I_{\rm net}$）。
@@ -1652,6 +1736,16 @@ pub async fn check_data_perimeter(
     perimeter: &PerimeterConfig,
     config: &AnalysisConfig,
 ) -> Result<PerimeterReport> {
+    check_data_perimeter_with_cached_private_plane(bundle, perimeter, config, None).await
+}
+
+/// 检查四维 Agentic Data Perimeter 越界，并在传入预计算的 `PrivatePlaneCheckEvaluation` 时直接复用。
+pub async fn check_data_perimeter_with_cached_private_plane(
+    bundle: &CompiledDogwoodBundle,
+    perimeter: &PerimeterConfig,
+    config: &AnalysisConfig,
+    cached_private_plane: Option<&PrivatePlaneCheckEvaluation>,
+) -> Result<PerimeterReport> {
     config.validate()?;
     validate_perimeter_action_specs(bundle, perimeter)?;
     let mut violations = Vec::new();
@@ -1743,6 +1837,7 @@ pub async fn check_data_perimeter(
         .await?;
     }
 
+    let mut extra_warnings = Vec::new();
     if let Some(reg) = &perimeter.registry {
         check_policy_registry_consistency_into_perimeter(
             bundle,
@@ -1751,6 +1846,24 @@ pub async fn check_data_perimeter(
             &mut violations,
             &mut dimension_scopes,
         );
+        if reg.has_private_plane_declarations() {
+            if let Some(cached) = cached_private_plane {
+                violations.extend(cached.violations.iter().cloned());
+                dimension_scopes.extend(cached.dimension_scopes.clone());
+                extra_warnings.extend(cached.warnings.iter().cloned());
+            } else {
+                let eval = evaluate_private_plane_consistency_with_exemptions(
+                    bundle,
+                    reg,
+                    &perimeter.static_exemptions,
+                    config,
+                )
+                .await?;
+                violations.extend(eval.violations);
+                dimension_scopes.extend(eval.dimension_scopes);
+                extra_warnings.extend(eval.warnings);
+            }
+        }
     }
 
     for violation in &mut violations {
@@ -1759,7 +1872,7 @@ pub async fn check_data_perimeter(
         }
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = extra_warnings;
     for (dim, scope) in &dimension_scopes {
         if let TierLevel::Tier3BoundedK(k) = scope.tier_used {
             warnings.push(format!(
@@ -1819,6 +1932,16 @@ pub async fn run_static_defect_checks_with_warnings(
     perimeter: Option<&PerimeterConfig>,
     config: &AnalysisConfig,
 ) -> Result<(Vec<DefectFinding>, Vec<String>)> {
+    run_static_defect_checks_with_cached_private_plane(bundle, perimeter, config, None).await
+}
+
+/// 运行 6 类 Dogwood 专属静态缺陷全量诊断，并在传入预计算的 `PrivatePlaneCheckEvaluation` 时直接复用。
+pub async fn run_static_defect_checks_with_cached_private_plane(
+    bundle: &CompiledDogwoodBundle,
+    perimeter: Option<&PerimeterConfig>,
+    config: &AnalysisConfig,
+    cached_private_plane: Option<&PrivatePlaneCheckEvaluation>,
+) -> Result<(Vec<DefectFinding>, Vec<String>)> {
     config.validate()?;
     let mut findings = Vec::new();
     let mut warnings = Vec::new();
@@ -1864,6 +1987,22 @@ pub async fn run_static_defect_checks_with_warnings(
         && let Some(reg) = &p.registry
     {
         findings.extend(check_policy_registry_consistency_findings(bundle, reg));
+        if reg.has_private_plane_declarations() {
+            if let Some(cached) = cached_private_plane {
+                findings.extend(cached.findings.iter().cloned());
+                warnings.extend(cached.warnings.iter().cloned());
+            } else {
+                let eval = evaluate_private_plane_consistency_with_exemptions(
+                    bundle,
+                    reg,
+                    &p.static_exemptions,
+                    config,
+                )
+                .await?;
+                findings.extend(eval.findings);
+                warnings.extend(eval.warnings);
+            }
+        }
     }
     let default_transition_actions = [
         r#"Box::Action::"taint:declassify""#.to_string(),
@@ -8910,6 +9049,5074 @@ fn resolve_param_path(raw: &str, env_bundle: &CompiledEnvBundle) -> Result<Vec<S
     )))
 }
 
+// ===========================================================================
+// Exclusive Private Plane Formal Verification (S1-S2, P1-P4, Polarity-Safe Glob)
+// ===========================================================================
+
+/// Polarity mode for translating Grimsel registry globs into Cedar `Term` formulas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobApproxMode {
+    /// Positive violation target (`P2`/`P3`/`P4` and positive tag triggers): sound
+    /// over-approximation; SAT witnesses are re-verified with [`registry_glob_match`].
+    OverApproxTarget,
+    /// Negative allowlist (`P1` `AllowedPrivEndpoint`): must never over-approximate; exact when
+    /// expressible in Cedar `OrdPattern`, otherwise under-approximates to `false`.
+    UnderApproxAllowlist,
+}
+
+/// Combined single-pass evaluation output for exclusive private plane checks (`S1`–`S2`, `P1`–`P4`),
+/// reused across `ValidateReport` and `PerimeterReport` to avoid solving `cvc5` twice.
+#[derive(Debug, Clone, Default)]
+pub struct PrivatePlaneCheckEvaluation {
+    pub findings: Vec<DefectFinding>,
+    pub violations: Vec<PerimeterViolation>,
+    pub dimension_scopes: BTreeMap<String, ProofScope>,
+    pub warnings: Vec<String>,
+}
+
+fn glob_to_ord_pattern_raw(pattern: &str) -> OrdPattern {
+    let mut elems = Vec::with_capacity(pattern.len());
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            elems.push(PatternElem::Wildcard);
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+        } else {
+            let ch = pattern[i..].chars().next().expect("valid UTF-8 boundary");
+            elems.push(PatternElem::Char(ch));
+            i += ch.len_utf8();
+        }
+    }
+    OrdPattern::from(Pattern::from(elems))
+}
+
+fn slash_at_least_pattern(min_slashes: usize) -> OrdPattern {
+    let mut elems = Vec::with_capacity(min_slashes * 2 + 1);
+    elems.push(PatternElem::Wildcard);
+    for _ in 0..min_slashes {
+        elems.push(PatternElem::Char('/'));
+        elems.push(PatternElem::Wildcard);
+    }
+    OrdPattern::from(Pattern::from(elems))
+}
+
+fn is_composite_glob_pattern(pattern: &str) -> bool {
+    if !pattern.contains('*') || !pattern.contains("**") {
+        return false;
+    }
+    if pattern == "**" || pattern == "/**" {
+        return false;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/**")
+        && !prefix.is_empty()
+        && !prefix.contains('*')
+    {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("**/")
+        && !suffix.contains('*')
+    {
+        return false;
+    }
+    true
+}
+
+/// Compiles a Grimsel `registry_glob_match` pattern into a polarity-safe Cedar `Term` using only
+/// `eq`, `string_like`, `and`, `or`, and `not`.
+///
+/// - Pure literals (`!pattern.contains('*')`): exact `eq(s, pattern)` in both modes.
+/// - Single-`*` patterns (`!pattern.contains("**")`): exact slash-bounded matching
+///   `string_like(s, ord_pat) && !string_like(s, slash_at_least(k + 1))` in both modes.
+/// - Literal `prefix/**` (no `*` in `prefix`): exact `eq(s, prefix) || string_like(s, "{prefix}/*")`.
+/// - Literal `**/suffix` (no `*` in `suffix`): exact
+///   `eq(s, suffix) || eq(s, "/{suffix}") || string_like(s, "*/{suffix}")`.
+/// - Composite patterns (single `*` in prefix of `prefix/**`, middle `/**/`, or mixed `**`/`*`):
+///   sound over-approximation in [`GlobApproxMode::OverApproxTarget`] (expanding trailing `/**` to
+///   `prefix || prefix/*` and replacing `/**/` with `/*`), or `false` in
+///   [`GlobApproxMode::UnderApproxAllowlist`].
+pub fn compile_registry_glob_term(str_term: &Term, pattern: &str, mode: GlobApproxMode) -> Term {
+    if !pattern.contains('*') {
+        return term_factory::eq(str_term.clone(), Term::from(Attr::new(pattern)));
+    }
+    if pattern == "**" {
+        return Term::from(true);
+    }
+    if pattern == "/**" {
+        return term_factory::string_like(str_term.clone(), glob_to_ord_pattern_raw("/*"));
+    }
+    if !pattern.contains("**") {
+        let slash_count = pattern.chars().filter(|&c| c == '/').count();
+        let ord_pat = glob_to_ord_pattern_raw(pattern);
+        let too_many_slashes = slash_at_least_pattern(slash_count + 1);
+        return term_factory::and(
+            term_factory::string_like(str_term.clone(), ord_pat),
+            term_factory::not(term_factory::string_like(
+                str_term.clone(),
+                too_many_slashes,
+            )),
+        );
+    }
+    if let Some(prefix) = pattern.strip_suffix("/**")
+        && !prefix.is_empty()
+        && !prefix.contains('*')
+    {
+        let subtree_pat = glob_to_ord_pattern_raw(&format!("{prefix}/*"));
+        return term_factory::or(
+            term_factory::eq(str_term.clone(), Term::from(Attr::new(prefix))),
+            term_factory::string_like(str_term.clone(), subtree_pat),
+        );
+    }
+    if let Some(suffix) = pattern.strip_prefix("**/")
+        && !suffix.contains('*')
+    {
+        let slash_suffix = format!("/{suffix}");
+        let any_dir_suffix = glob_to_ord_pattern_raw(&format!("*/{suffix}"));
+        return term_factory::or(
+            term_factory::eq(str_term.clone(), Term::from(Attr::new(suffix))),
+            term_factory::or(
+                term_factory::eq(str_term.clone(), Term::from(Attr::new(&slash_suffix))),
+                term_factory::string_like(str_term.clone(), any_dir_suffix),
+            ),
+        );
+    }
+    match mode {
+        GlobApproxMode::UnderApproxAllowlist => Term::from(false),
+        GlobApproxMode::OverApproxTarget => {
+            if let Some(prefix) = pattern.strip_suffix("/**")
+                && !prefix.is_empty()
+            {
+                let norm_prefix = prefix.replace("/**/", "/*");
+                let exact_dir =
+                    term_factory::string_like(str_term.clone(), glob_to_ord_pattern_raw(&norm_prefix));
+                let subtree = term_factory::string_like(
+                    str_term.clone(),
+                    glob_to_ord_pattern_raw(&format!("{norm_prefix}/*")),
+                );
+                term_factory::or(exact_dir, subtree)
+            } else {
+                let norm = pattern.replace("/**/", "/*");
+                term_factory::string_like(str_term.clone(), glob_to_ord_pattern_raw(&norm))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GlobTok {
+    Lit(char),
+    Segment,
+    Any,
+    ZeroOrMoreDirs,
+    OptionalSubtree,
+}
+
+fn tokenize_registry_glob(pattern: &str) -> Vec<GlobTok> {
+    let bytes = pattern.as_bytes();
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if pattern[i..].starts_with("**/") {
+            tokens.push(GlobTok::ZeroOrMoreDirs);
+            i += 3;
+        } else if i > 0 && &pattern[i..] == "/**" {
+            tokens.push(GlobTok::OptionalSubtree);
+            i += 3;
+        } else if pattern[i..].starts_with("**") {
+            tokens.push(GlobTok::Any);
+            i += 2;
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+        } else if bytes[i] == b'*' {
+            tokens.push(GlobTok::Segment);
+            i += 1;
+        } else {
+            let ch = pattern[i..].chars().next().expect("valid UTF-8 boundary");
+            tokens.push(GlobTok::Lit(ch));
+            i += ch.len_utf8();
+        }
+    }
+    tokens
+}
+
+fn registry_glob_to_smt_regex(pattern: &str) -> Option<String> {
+    if pattern
+        .chars()
+        .any(|c| (c as u32) > 0x2_FFFF)
+    {
+        return None;
+    }
+    let tokens = tokenize_registry_glob(pattern);
+    if tokens.is_empty() {
+        return Some("(str.to_re \"\")".to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut lit_buf = String::new();
+    let flush_lit = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(format!("(str.to_re \"{}\")", encode_smt_string(buf)));
+            buf.clear();
+        }
+    };
+    for tok in tokens {
+        match tok {
+            GlobTok::Lit(c) => lit_buf.push(c),
+            GlobTok::Segment => {
+                flush_lit(&mut lit_buf, &mut parts);
+                parts.push("(re.* (re.diff re.allchar (str.to_re \"/\")))".to_string());
+            }
+            GlobTok::Any => {
+                flush_lit(&mut lit_buf, &mut parts);
+                parts.push("(re.* re.allchar)".to_string());
+            }
+            GlobTok::ZeroOrMoreDirs => {
+                flush_lit(&mut lit_buf, &mut parts);
+                parts.push(
+                    "(re.union (str.to_re \"\") (re.++ (re.* re.allchar) (str.to_re \"/\")))"
+                        .to_string(),
+                );
+            }
+            GlobTok::OptionalSubtree => {
+                flush_lit(&mut lit_buf, &mut parts);
+                parts.push(
+                    "(re.union (str.to_re \"\") (re.++ (str.to_re \"/\") (re.* re.allchar)))"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    flush_lit(&mut lit_buf, &mut parts);
+    if parts.len() == 1 {
+        Some(parts.remove(0))
+    } else {
+        Some(format!("(re.++ {})", parts.join(" ")))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobCharClass {
+    Lit(char),
+    NotSlash,
+    Any,
+}
+
+impl GlobCharClass {
+    fn intersects(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Lit(a), Self::Lit(b)) => a == b,
+            (Self::Lit(c), Self::NotSlash) | (Self::NotSlash, Self::Lit(c)) => c != '/',
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::NotSlash, Self::NotSlash) => true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlobNfaState {
+    chars: Vec<(GlobCharClass, usize)>,
+    eps: Vec<usize>,
+}
+
+struct GlobNfa {
+    states: Vec<GlobNfaState>,
+    accept: usize,
+}
+
+impl GlobNfa {
+    fn compile(pattern: &str) -> Self {
+        let mut states = vec![GlobNfaState::default()];
+        let mut cur = 0usize;
+        for tok in tokenize_registry_glob(pattern) {
+            let next = states.len();
+            states.push(GlobNfaState::default());
+            match tok {
+                GlobTok::Lit(c) => {
+                    states[cur].chars.push((GlobCharClass::Lit(c), next));
+                }
+                GlobTok::Segment => {
+                    states[cur].chars.push((GlobCharClass::NotSlash, cur));
+                    states[cur].eps.push(next);
+                }
+                GlobTok::Any => {
+                    states[cur].chars.push((GlobCharClass::Any, cur));
+                    states[cur].eps.push(next);
+                }
+                GlobTok::ZeroOrMoreDirs => {
+                    let loop_st = states.len();
+                    states.push(GlobNfaState::default());
+                    states[cur].eps.push(next);
+                    states[cur].eps.push(loop_st);
+                    states[loop_st].chars.push((GlobCharClass::Any, loop_st));
+                    states[loop_st].chars.push((GlobCharClass::Lit('/'), next));
+                }
+                GlobTok::OptionalSubtree => {
+                    let tail = states.len();
+                    states.push(GlobNfaState::default());
+                    states[cur].eps.push(next);
+                    states[cur].chars.push((GlobCharClass::Lit('/'), tail));
+                    states[tail].chars.push((GlobCharClass::Any, tail));
+                    states[tail].eps.push(next);
+                }
+            }
+            cur = next;
+        }
+        Self {
+            states,
+            accept: cur,
+        }
+    }
+
+    fn eps_closure(&self, start: usize) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(s) = stack.pop() {
+            if seen.insert(s) {
+                for &nxt in &self.states[s].eps {
+                    if !seen.contains(&nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+}
+
+fn globs_intersect(p1: &str, p2: &str) -> bool {
+    let n1 = GlobNfa::compile(p1);
+    let n2 = GlobNfa::compile(p2);
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for s1 in n1.eps_closure(0) {
+        for s2 in n2.eps_closure(0) {
+            if visited.insert((s1, s2)) {
+                queue.push_back((s1, s2));
+            }
+        }
+    }
+    while let Some((s1, s2)) = queue.pop_front() {
+        if s1 == n1.accept && s2 == n2.accept {
+            return true;
+        }
+        for &(c1, t1) in &n1.states[s1].chars {
+            for &(c2, t2) in &n2.states[s2].chars {
+                if c1.intersects(c2) {
+                    for ns1 in n1.eps_closure(t1) {
+                        for ns2 in n2.eps_closure(t2) {
+                            if visited.insert((ns1, ns2)) {
+                                queue.push_back((ns1, ns2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedResourceMatcher {
+    Fs {
+        path: String,
+    },
+    Http {
+        method: Option<String>,
+        host: String,
+        port: Option<i64>,
+        path: String,
+    },
+    Net {
+        host: String,
+        port: Option<i64>,
+    },
+    Mcp {
+        server: String,
+        tool: Option<String>,
+    },
+    Channel {
+        name: String,
+    },
+}
+
+fn parse_host_port(authority: &str) -> Option<(String, Option<i64>)> {
+    let auth = authority.trim();
+    if auth.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = auth.strip_prefix('[') {
+        let (host, rest) = after_open.split_once(']')?;
+        if rest.is_empty() {
+            return Some((host.to_string(), None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str == "*" {
+            return Some((host.to_string(), None));
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_string(), Some(i64::from(port))));
+    }
+    if let Some((host, port_str)) = auth.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+    {
+        if port_str == "*" {
+            return Some((host.to_string(), None));
+        }
+        if let Ok(port) = port_str.parse::<u16>() {
+            return Some((host.to_string(), Some(i64::from(port))));
+        }
+    }
+    Some((auth.to_string(), None))
+}
+
+fn parse_resource_matcher(raw: &str) -> Option<ParsedResourceMatcher> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("fs:") {
+        return Some(ParsedResourceMatcher::Fs {
+            path: rest.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("channel:") {
+        return Some(ParsedResourceMatcher::Channel {
+            name: rest.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("mcp:") {
+        if let Some((server, tool)) = rest.split_once('/') {
+            return Some(ParsedResourceMatcher::Mcp {
+                server: server.to_string(),
+                tool: (!tool.is_empty()).then(|| tool.to_string()),
+            });
+        }
+        if let Some((server, tool)) = rest.split_once(':') {
+            return Some(ParsedResourceMatcher::Mcp {
+                server: server.to_string(),
+                tool: (!tool.is_empty()).then(|| tool.to_string()),
+            });
+        }
+        return Some(ParsedResourceMatcher::Mcp {
+            server: rest.to_string(),
+            tool: None,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("net:") {
+        let (host, port) = parse_host_port(rest)?;
+        return Some(ParsedResourceMatcher::Net { host, port });
+    }
+    if let Some(mut rest) = trimmed
+        .strip_prefix("http:")
+        .or_else(|| trimmed.strip_prefix("https:"))
+    {
+        rest = rest.strip_prefix("//").unwrap_or(rest);
+        let mut method = None;
+        for cand in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
+            if let Some(after) = rest
+                .strip_prefix(cand)
+                .and_then(|s| s.strip_prefix(':').or_else(|| s.strip_prefix(' ')))
+            {
+                method = Some(cand.to_string());
+                rest = after.trim_start();
+                break;
+            }
+        }
+        let (authority, path) = if let Some(slash_idx) = rest.find('/') {
+            (&rest[..slash_idx], rest[slash_idx..].to_string())
+        } else {
+            (rest, "/**".to_string())
+        };
+        let (host, port) = parse_host_port(authority)?;
+        return Some(ParsedResourceMatcher::Http {
+            method,
+            host,
+            port,
+            path,
+        });
+    }
+    None
+}
+
+impl ParsedResourceMatcher {
+    fn has_composite_glob(&self) -> bool {
+        match self {
+            Self::Fs { path } => is_composite_glob_pattern(path),
+            Self::Http { host, path, .. } => {
+                is_composite_glob_pattern(host) || is_composite_glob_pattern(path)
+            }
+            Self::Net { host, .. } => is_composite_glob_pattern(host),
+            Self::Mcp { server, tool } => {
+                is_composite_glob_pattern(server)
+                    || tool.as_deref().is_some_and(is_composite_glob_pattern)
+            }
+            Self::Channel { name } => is_composite_glob_pattern(name),
+        }
+    }
+}
+
+fn normalize_mcp_namespace(server: &str) -> String {
+    server.replace('-', "_")
+}
+
+fn matcher_conflicts_for_s2(a: &ParsedResourceMatcher, b: &ParsedResourceMatcher) -> bool {
+    let ports_compat = |p1: Option<i64>, p2: Option<i64>| match (p1, p2) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    };
+    match (a, b) {
+        (
+            ParsedResourceMatcher::Http {
+                method: m1,
+                host: h1,
+                port: p1,
+                path: path1,
+            },
+            ParsedResourceMatcher::Http {
+                method: m2,
+                host: h2,
+                port: p2,
+                path: path2,
+            },
+        ) => {
+            let method_ok = match (m1, m2) {
+                (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                _ => true,
+            };
+            method_ok
+                && ports_compat(*p1, *p2)
+                && globs_intersect(h1, h2)
+                && globs_intersect(path1, path2)
+        }
+        (
+            ParsedResourceMatcher::Net { host: h1, port: p1 },
+            ParsedResourceMatcher::Net { host: h2, port: p2 },
+        ) => ports_compat(*p1, *p2) && globs_intersect(h1, h2),
+        (
+            ParsedResourceMatcher::Http {
+                host: h1, port: p1, ..
+            },
+            ParsedResourceMatcher::Net { host: h2, port: p2 },
+        )
+        | (
+            ParsedResourceMatcher::Net { host: h2, port: p2 },
+            ParsedResourceMatcher::Http {
+                host: h1, port: p1, ..
+            },
+        ) => ports_compat(*p1, *p2) && globs_intersect(h1, h2),
+        (
+            ParsedResourceMatcher::Mcp {
+                server: s1,
+                tool: t1,
+            },
+            ParsedResourceMatcher::Mcp {
+                server: s2,
+                tool: t2,
+            },
+        ) => {
+            let tool_ok = match (t1, t2) {
+                (Some(x), Some(y)) => globs_intersect(x, y),
+                _ => true,
+            };
+            (globs_intersect(s1, s2)
+                || globs_intersect(
+                    &normalize_mcp_namespace(s1),
+                    &normalize_mcp_namespace(s2),
+                ))
+                && tool_ok
+        }
+        _ => false,
+    }
+}
+
+const RESERVED_WIPEABLE_SYSTEM_DIRS: &[&str] = &[
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/proc", "/root", "/run",
+    "/sbin", "/sys", "/tmp", "/usr", "/var",
+];
+
+fn parse_valid_wipeable_prefix(matcher: &str) -> std::result::Result<String, String> {
+    let Some(fs_path) = matcher.strip_prefix("fs:") else {
+        return Err(format!("matcher `{matcher}` must use `fs:` scheme"));
+    };
+    let Some(prefix) = fs_path.strip_suffix("/**") else {
+        return Err(format!(
+            "matcher `{matcher}` must have canonical subtree form `fs:/<segments>/**`"
+        ));
+    };
+    if prefix.is_empty() || !prefix.starts_with('/') {
+        return Err(format!(
+            "matcher `{matcher}` must specify a non-empty absolute directory prefix before `/**`"
+        ));
+    }
+    if prefix.contains('*') {
+        return Err(format!(
+            "matcher `{matcher}` must not contain `*` before trailing `/**`"
+        ));
+    }
+    if prefix.ends_with('/') {
+        return Err(format!(
+            "matcher `{matcher}` must not contain trailing `/` before `/**`"
+        ));
+    }
+    let segs: Vec<&str> = prefix[1..].split('/').collect();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err(format!(
+            "matcher `{matcher}` must not contain empty, `.`, or `..` path segments"
+        ));
+    }
+    if RESERVED_WIPEABLE_SYSTEM_DIRS.contains(&prefix) {
+        return Err(format!(
+            "matcher `{matcher}` targets reserved system directory `{prefix}`"
+        ));
+    }
+    Ok(prefix.to_string())
+}
+
+fn is_unrooted_fs_glob(fs_path: &str) -> bool {
+    let trimmed = fs_path.trim();
+    !trimmed.starts_with('/') || trimmed == "/**" || trimmed.starts_with("/**/")
+}
+
+fn wipe_prefix_overlaps_non_wipeable_fs(wipe_prefix: &str, other_fs_path: &str) -> bool {
+    let other = other_fs_path.trim();
+    if is_unrooted_fs_glob(other) {
+        return false;
+    }
+    if other == "/" {
+        return true;
+    }
+    let wipe_pat = format!("{wipe_prefix}/**");
+    globs_intersect(&wipe_pat, other)
+}
+
+fn resolve_declared_agent_plane(
+    agent: &RegistryAgentEntry,
+) -> std::result::Result<Option<RegistryAgentPlane>, String> {
+    match (agent.plane, agent.external_egress) {
+        (Some(RegistryAgentPlane::Public), None | Some(true)) | (None, Some(true)) => {
+            Ok(Some(RegistryAgentPlane::Public))
+        }
+        (Some(RegistryAgentPlane::Private), None | Some(false)) | (None, Some(false)) => {
+            Ok(Some(RegistryAgentPlane::Private))
+        }
+        (None, None) => Ok(None),
+        (Some(RegistryAgentPlane::Private), Some(true))
+        | (Some(RegistryAgentPlane::Public), Some(false)) => Err(format!(
+            "agent `{}` declares contradictory plane={:?} and external_egress={:?}",
+            agent.id, agent.plane, agent.external_egress
+        )),
+    }
+}
+
+fn resource_in_workspace(res: &RegistryResourceEntry, ws: &str) -> bool {
+    if let Some(ref single) = res.workspace {
+        single == ws
+    } else if !res.workspaces.is_empty() {
+        res.workspaces.iter().any(|w| w == ws)
+    } else {
+        true
+    }
+}
+
+fn resource_is_global(res: &RegistryResourceEntry) -> bool {
+    res.workspace.is_none() && res.workspaces.is_empty()
+}
+
+fn agent_in_workspace(agent: &RegistryAgentEntry, ws: &str) -> bool {
+    if let Some(ref single) = agent.workspace {
+        single == ws
+    } else if !agent.workspaces.is_empty() {
+        agent.workspaces.contains_key(ws)
+    } else {
+        true
+    }
+}
+
+fn normalized_endpoints(agent: &RegistryAgentEntry) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(ref spec) = agent.endpoint {
+        for ep in spec.as_slice_vec() {
+            let norm = ep.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !norm.is_empty() {
+                out.insert(norm);
+            }
+        }
+    }
+    out
+}
+
+fn push_private_plane_issue(
+    eval: &mut PrivatePlaneCheckEvaluation,
+    dimension: PerimeterDimension,
+    env: RequestEnvSummary,
+    check_id: String,
+    message: String,
+    outcome: CheckOutcome,
+    witnesses: Vec<TraceWitness>,
+) {
+    let (proof_scope, witness_list) = match &outcome {
+        CheckOutcome::Proved { scope } | CheckOutcome::SymbolicSat { scope, .. } => {
+            (Some(scope.clone()), witnesses)
+        }
+        CheckOutcome::Counterexample { witness } => {
+            let mut ws = witnesses;
+            ws.push(witness.clone());
+            (None, ws)
+        }
+        CheckOutcome::Unknown { .. } => (None, witnesses),
+    };
+    let finding_hash = compute_finding_hash_with_discriminator(
+        DefectKind::ValidationError,
+        None,
+        None,
+        std::slice::from_ref(&env),
+        Some(&check_id),
+    );
+    eval.findings.push(DefectFinding {
+        kind: DefectKind::ValidationError,
+        severity: Severity::High,
+        policy_id: None,
+        leaf_id: None,
+        envs: vec![env.clone()],
+        message: message.clone(),
+        proof_scope,
+        witnesses: witness_list,
+        span: None,
+        discriminator: Some(check_id.clone()),
+        finding_hash,
+    });
+    eval.violations.push(PerimeterViolation {
+        dimension,
+        env,
+        check_id: Some(check_id),
+        message,
+        outcome,
+        span: None,
+    });
+}
+
+fn record_scope_entry(
+    scopes: &mut BTreeMap<String, ProofScope>,
+    key: &str,
+    scope: &ProofScope,
+) {
+    scopes
+        .entry(key.to_string())
+        .and_modify(|cur| {
+            let rank = |t: TierLevel| match t {
+                TierLevel::Tier0ZeroHistory => 0u8,
+                TierLevel::Tier1AbstractOver => 1,
+                TierLevel::Tier2ExactDecidable => 2,
+                TierLevel::Tier3BoundedK(_) => 3,
+            };
+            if rank(scope.tier_used) > rank(cur.tier_used) {
+                *cur = scope.clone();
+            }
+        })
+        .or_insert_with(|| scope.clone());
+}
+
+fn collect_policy_resource_literals(bundle: &CompiledDogwoodBundle) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for policy in bundle.lowered().as_cedar().policies() {
+        let refs = extract_policy_registry_refs(policy);
+        for res_id in refs.resource_uids {
+            if !res_id.is_empty() && res_id != "unused" {
+                out.insert(res_id);
+            }
+        }
+    }
+    out
+}
+
+fn collect_policy_agent_literals(bundle: &CompiledDogwoodBundle) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for policy in bundle.lowered().as_cedar().policies() {
+        let refs = extract_policy_registry_refs(policy);
+        for agent_id in refs.agents {
+            if !agent_id.is_empty() {
+                out.insert(agent_id);
+            }
+        }
+    }
+    out
+}
+
+fn collect_relevant_workspaces(
+    bundle: &CompiledDogwoodBundle,
+    reg: &RegistryConsistencyConfig,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut all_ws = reg.all_declared_workspaces();
+    all_ws.extend(collect_policy_resource_literals(bundle));
+    let has_global_excl = reg
+        .resources
+        .iter()
+        .any(|r| r.enabled && r.exclusive_private && resource_is_global(r));
+    let has_global_priv_ep = reg
+        .resources
+        .iter()
+        .any(|r| r.enabled && r.private_endpoint && resource_is_global(r));
+    let has_global_priv_agent = reg.agents.iter().any(|a| {
+        !is_wildcard_agent_id(&a.id)
+            && matches!(
+                resolve_declared_agent_plane(a),
+                Ok(Some(RegistryAgentPlane::Private))
+            )
+            && a.workspace.is_none()
+            && a.workspaces.is_empty()
+    });
+    if has_global_excl || has_global_priv_ep || has_global_priv_agent || all_ws.is_empty() {
+        all_ws.insert("default".to_string());
+    }
+
+    let mut governed_ws = BTreeSet::new();
+    for res in &reg.resources {
+        if !res.enabled || (!res.exclusive_private && !res.private_endpoint) {
+            continue;
+        }
+        if let Some(ref single) = res.workspace {
+            if !single.is_empty() {
+                governed_ws.insert(single.clone());
+                all_ws.insert(single.clone());
+            }
+        } else if !res.workspaces.is_empty() {
+            for ws in &res.workspaces {
+                if !ws.is_empty() {
+                    governed_ws.insert(ws.clone());
+                    all_ws.insert(ws.clone());
+                }
+            }
+        } else {
+            governed_ws.extend(all_ws.iter().cloned());
+        }
+    }
+    for agent in &reg.agents {
+        if !is_wildcard_agent_id(&agent.id)
+            && matches!(
+                resolve_declared_agent_plane(agent),
+                Ok(Some(RegistryAgentPlane::Private))
+            )
+        {
+            if let Some(ref single) = agent.workspace {
+                if !single.is_empty() {
+                    governed_ws.insert(single.clone());
+                }
+            } else if !agent.workspaces.is_empty() {
+                governed_ws.extend(agent.workspaces.keys().filter(|w| !w.is_empty()).cloned());
+            } else {
+                governed_ws.extend(all_ws.iter().cloned());
+            }
+        }
+    }
+    (all_ws, governed_ws)
+}
+
+fn run_private_plane_s1_s2(
+    bundle: &CompiledDogwoodBundle,
+    reg: &RegistryConsistencyConfig,
+    config: &AnalysisConfig,
+    eval: &mut PrivatePlaneCheckEvaluation,
+) {
+    let scope =
+        ProofScope::from_config(config, ProviderModelTier::None, TierLevel::Tier0ZeroHistory);
+    let s1_env = RequestEnvSummary {
+        principal: "Box::Agent".to_string(),
+        action: "private_plane:s1".to_string(),
+        resource: "Box::Resource".to_string(),
+    };
+    let s2_env = RequestEnvSummary {
+        principal: "Box::Agent".to_string(),
+        action: "private_plane:s2".to_string(),
+        resource: "Box::Resource".to_string(),
+    };
+
+    let make_outcome = |reason: &str| CheckOutcome::SymbolicSat {
+        scope: scope.clone(),
+        required_len: 0,
+        reason: reason.to_string(),
+        witness: None,
+    };
+
+    // S1: Agent plane declarations & wildcard restriction.
+    for agent in &reg.agents {
+        match resolve_declared_agent_plane(agent) {
+            Err(err) => {
+                let cid = format!("private_plane:s1_agent_plane_conflict:{}", agent.id);
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    cid,
+                    err.clone(),
+                    make_outcome(&err),
+                    Vec::new(),
+                );
+            }
+            Ok(Some(RegistryAgentPlane::Private)) if is_wildcard_agent_id(&agent.id) => {
+                let msg = format!(
+                    "Wildcard agent `{}` must not declare plane=private or external_egress=false",
+                    agent.id
+                );
+                let cid = format!("private_plane:s1_wildcard_private_agent:{}", agent.id);
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    cid,
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Collect non-wipeable enabled fs: matchers for exact NFA intersection overlap validation.
+    let mut non_wipeable_fs_matchers: Vec<(String, String)> = Vec::new();
+    for res in &reg.resources {
+        if !res.enabled || res.private_wipeable {
+            continue;
+        }
+        for m in &res.matchers {
+            if let Some(fs_path) = m.trim().strip_prefix("fs:")
+                && !is_unrooted_fs_glob(fs_path)
+            {
+                non_wipeable_fs_matchers.push((res.id.clone(), fs_path.trim().to_string()));
+            }
+        }
+    }
+
+    // S1: Resource self-consistency, private_endpoint, and private_wipeable 4 hard checks.
+    for res in &reg.resources {
+        if !res.enabled {
+            continue;
+        }
+        if res.workspace.is_some() && !res.workspaces.is_empty() {
+            let msg = format!(
+                "Resource `{}` sets both `workspace` and `workspaces`, which are mutually exclusive",
+                res.id
+            );
+            push_private_plane_issue(
+                eval,
+                PerimeterDimension::Resource,
+                s1_env.clone(),
+                format!("private_plane:s1_resource_workspace_conflict:{}", res.id),
+                msg.clone(),
+                make_outcome(&msg),
+                Vec::new(),
+            );
+        }
+        if res.exclusive_private {
+            if res.shared {
+                let msg = format!(
+                    "Resource `{}` cannot set both `exclusive_private = true` and `shared = true`",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    format!("private_plane:s1_exclusive_shared:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            if res
+                .matchers
+                .iter()
+                .any(|m| m.trim().starts_with("channel:"))
+            {
+                let msg = format!(
+                    "Resource `{}` sets `exclusive_private = true` with a `channel:` matcher, which is forbidden",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    format!("private_plane:s1_exclusive_channel:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+        }
+        if res.private_endpoint {
+            if res.shared {
+                let msg = format!(
+                    "Resource `{}` cannot set both `private_endpoint = true` and `shared = true`",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s1_env.clone(),
+                    format!("private_plane:s1_private_endpoint_shared:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            if res.private_wipeable {
+                let msg = format!(
+                    "Resource `{}` cannot set both `private_endpoint = true` and `private_wipeable = true`",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s1_env.clone(),
+                    format!("private_plane:s1_private_endpoint_wipeable:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            if res.tags.iter().any(|t| t.starts_with("untrusted:")) {
+                let msg = format!(
+                    "Resource `{}` with `private_endpoint = true` must not carry `untrusted:*` integrity tags",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s1_env.clone(),
+                    format!("private_plane:s1_private_endpoint_untrusted:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            if res.matchers.is_empty() {
+                let msg = format!(
+                    "Resource `{}` with `private_endpoint = true` must declare at least one http:/net:/mcp: matcher",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s1_env.clone(),
+                    format!("private_plane:s1_private_endpoint_empty:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            for raw_m in &res.matchers {
+                let parsed = parse_resource_matcher(raw_m);
+                match parsed {
+                    Some(
+                        ParsedResourceMatcher::Http { .. }
+                        | ParsedResourceMatcher::Net { .. }
+                        | ParsedResourceMatcher::Mcp { .. },
+                    ) => {
+                        if let Some(ref p) = parsed
+                            && p.has_composite_glob()
+                        {
+                            let msg = format!(
+                                "Resource `{}` with `private_endpoint = true` uses composite glob `{raw_m}` (wildcard prefix before `/**` or middle `/**/`), which is rejected to keep P1 allowlists exact",
+                                res.id
+                            );
+                            push_private_plane_issue(
+                                eval,
+                                PerimeterDimension::Network,
+                                s1_env.clone(),
+                                format!(
+                                    "private_plane:s1_private_endpoint_composite_glob:{}",
+                                    res.id
+                                ),
+                                msg.clone(),
+                                make_outcome(&msg),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                    _ => {
+                        let msg = format!(
+                            "Resource `{}` with `private_endpoint = true` permits only `http:`, `net:`, or `mcp:` matchers, got `{raw_m}`",
+                            res.id
+                        );
+                        push_private_plane_issue(
+                            eval,
+                            PerimeterDimension::Network,
+                            s1_env.clone(),
+                            format!("private_plane:s1_private_endpoint_matcher_kind:{}", res.id),
+                            msg.clone(),
+                            make_outcome(&msg),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        }
+        if res.private_wipeable {
+            if !res.exclusive_private {
+                let msg = format!(
+                    "Resource `{}` sets `private_wipeable = true` without `exclusive_private = true`",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    format!("private_plane:s1_wipeable_not_exclusive:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            if res.matchers.is_empty() {
+                let msg = format!(
+                    "Resource `{}` with `private_wipeable = true` must declare at least one canonical `fs:/<segments>/**` matcher",
+                    res.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Resource,
+                    s1_env.clone(),
+                    format!("private_plane:s1_wipeable_invalid_matcher:{}", res.id),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+            for raw_m in &res.matchers {
+                match parse_valid_wipeable_prefix(raw_m.trim()) {
+                    Ok(wipe_prefix) => {
+                        for (other_id, other_pat) in &non_wipeable_fs_matchers {
+                            if wipe_prefix_overlaps_non_wipeable_fs(&wipe_prefix, other_pat) {
+                                let msg = format!(
+                                    "Wipeable resource `{}` subtree `{wipe_prefix}/**` overlaps non-wipeable resource `{other_id}` matcher `fs:{other_pat}`",
+                                    res.id
+                                );
+                                push_private_plane_issue(
+                                    eval,
+                                    PerimeterDimension::Resource,
+                                    s1_env.clone(),
+                                    format!(
+                                        "private_plane:s1_wipeable_overlaps_non_wipeable:{}:{other_id}",
+                                        res.id
+                                    ),
+                                    msg.clone(),
+                                    make_outcome(&msg),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Invalid `private_wipeable` matcher on resource `{}`: {err}",
+                            res.id
+                        );
+                        push_private_plane_issue(
+                            eval,
+                            PerimeterDimension::Resource,
+                            s1_env.clone(),
+                            format!("private_plane:s1_wipeable_invalid_matcher:{}", res.id),
+                            msg.clone(),
+                            make_outcome(&msg),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // S1: Every governed workspace with an enabled exclusive_private resource must have at least
+    // one exact Private agent covering it.
+    let (all_ws, _governed_ws) = collect_relevant_workspaces(bundle, reg);
+    let mut excl_workspaces = BTreeSet::new();
+    for res in &reg.resources {
+        if !res.enabled || !res.exclusive_private {
+            continue;
+        }
+        if let Some(ref single) = res.workspace {
+            if !single.is_empty() {
+                excl_workspaces.insert(single.clone());
+            }
+        } else if !res.workspaces.is_empty() {
+            excl_workspaces.extend(res.workspaces.iter().filter(|w| !w.is_empty()).cloned());
+        } else {
+            excl_workspaces.extend(all_ws.iter().cloned());
+        }
+    }
+    for ws in excl_workspaces {
+        let has_priv_agent = reg.agents.iter().any(|a| {
+            !is_wildcard_agent_id(&a.id)
+                && matches!(
+                    resolve_declared_agent_plane(a),
+                    Ok(Some(RegistryAgentPlane::Private))
+                )
+                && agent_in_workspace(a, &ws)
+        });
+        if !has_priv_agent {
+            let msg = format!(
+                "Governed workspace `{ws}` declares enabled `exclusive_private` resources without any exact `plane = \"private\"` agent covering `{ws}`"
+            );
+            push_private_plane_issue(
+                eval,
+                PerimeterDimension::Resource,
+                s1_env.clone(),
+                format!("private_plane:s1_exclusive_without_private_agent:{ws}"),
+                msg.clone(),
+                make_outcome(&msg),
+                Vec::new(),
+            );
+        }
+    }
+
+    // S2: private_endpoint must not overlap any shared=true resource endpoint.
+    let priv_eps: Vec<&RegistryResourceEntry> = reg
+        .resources
+        .iter()
+        .filter(|r| r.enabled && r.private_endpoint)
+        .collect();
+    let shared_res: Vec<&RegistryResourceEntry> = reg
+        .resources
+        .iter()
+        .filter(|r| r.enabled && r.shared)
+        .collect();
+    for pe in &priv_eps {
+        for sh in &shared_res {
+            let mut conflicted = false;
+            for pm in &pe.matchers {
+                let Some(pp) = parse_resource_matcher(pm) else {
+                    continue;
+                };
+                for sm in &sh.matchers {
+                    let Some(sp) = parse_resource_matcher(sm) else {
+                        continue;
+                    };
+                    if matcher_conflicts_for_s2(&pp, &sp) {
+                        conflicted = true;
+                        break;
+                    }
+                }
+                if conflicted {
+                    break;
+                }
+            }
+            if conflicted {
+                let msg = format!(
+                    "Private endpoint resource `{}` overlaps shared resource `{}`",
+                    pe.id, sh.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s2_env.clone(),
+                    format!(
+                        "private_plane:s2_private_endpoint_shared_conflict:{}:{}",
+                        pe.id, sh.id
+                    ),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    // S2: Private agent endpoint must not be shared with any Public agent.
+    for priv_a in &reg.agents {
+        if is_wildcard_agent_id(&priv_a.id)
+            || !matches!(
+                resolve_declared_agent_plane(priv_a),
+                Ok(Some(RegistryAgentPlane::Private))
+            )
+        {
+            continue;
+        }
+        let priv_eps = normalized_endpoints(priv_a);
+        if priv_eps.is_empty() {
+            continue;
+        }
+        for other_a in &reg.agents {
+            if other_a.id == priv_a.id {
+                continue;
+            }
+            let is_private_other = !is_wildcard_agent_id(&other_a.id)
+                && matches!(
+                    resolve_declared_agent_plane(other_a),
+                    Ok(Some(RegistryAgentPlane::Private))
+                );
+            if is_private_other {
+                continue;
+            }
+            let other_eps = normalized_endpoints(other_a);
+            if let Some(shared_ep) = priv_eps.intersection(&other_eps).next() {
+                let msg = format!(
+                    "Private agent `{}` shares endpoint `{shared_ep}` with public/wildcard agent `{}`",
+                    priv_a.id, other_a.id
+                );
+                push_private_plane_issue(
+                    eval,
+                    PerimeterDimension::Network,
+                    s2_env.clone(),
+                    format!(
+                        "private_plane:s2_shared_agent_endpoint:{}:{}",
+                        priv_a.id, other_a.id
+                    ),
+                    msg.clone(),
+                    make_outcome(&msg),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+}
+
+fn is_shell_spawn_exempted(
+    exemptions: &[StaticExemptionDecl],
+    ws: &str,
+    agent_id: &str,
+) -> bool {
+    let scoped = format!("{ws}:{agent_id}");
+    exemptions.iter().any(|ex| {
+        (ex.guarded_policy_id == "private_plane:unconfined_shell_spawn"
+            || ex.guarded_policy_id == "shell:spawn")
+            && ex.exempt_policy_ids.iter().any(|id| {
+                id == "*" || id == agent_id || id == ws || id == &scoped
+            })
+    })
+}
+
+fn entity_uid_for(type_name: &str, id: &str) -> std::result::Result<EntityUid, String> {
+    let ty = EntityTypeName::from_str(type_name)
+        .map_err(|e| format!("invalid entity type `{type_name}`: {e}"))?;
+    let eid = EntityId::new(id);
+    Ok(EntityUid::from_type_name_and_id(ty, eid))
+}
+
+fn unwrap_opt_if_needed(term: Term, extra_asserts: &mut Vec<Term>) -> Term {
+    if matches!(term.type_of(), TermType::Option { .. }) {
+        extra_asserts.push(term_factory::is_some(term.clone()));
+        term_factory::option_get(term)
+    } else {
+        term
+    }
+}
+
+fn get_dbox_rec(symenv: &SymEnv, asserts: &mut Vec<Term>) -> Option<Term> {
+    let TermType::Record { rty } = symenv.request.context.type_of() else {
+        return None;
+    };
+    if !rty.contains_key("dbox") {
+        return None;
+    }
+    let dbox_field = term_factory::record_get(symenv.request.context.clone(), &Attr::new("dbox"));
+    Some(unwrap_opt_if_needed(dbox_field, asserts))
+}
+
+fn get_input_rec(symenv: &SymEnv) -> Option<Term> {
+    let TermType::Record { rty } = symenv.request.context.type_of() else {
+        return None;
+    };
+    if !rty.contains_key("input") {
+        return None;
+    }
+    Some(term_factory::record_get(
+        symenv.request.context.clone(),
+        &Attr::new("input"),
+    ))
+}
+
+fn record_field_opt(rec: &Term, field: &str) -> Option<Term> {
+    let TermType::Record { rty } = rec.type_of() else {
+        return None;
+    };
+    rty.contains_key(field)
+        .then(|| term_factory::record_get(rec.clone(), &Attr::new(field)))
+}
+
+fn starts_with_slash_or_tilde_term(s: &Term) -> Term {
+    term_factory::or(
+        term_factory::string_like(s.clone(), glob_to_ord_pattern_raw("/*")),
+        term_factory::string_like(s.clone(), glob_to_ord_pattern_raw("~/*")),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct PrincipalSpec {
+    label: String,
+    agent_id: String,
+    direct_roles: BTreeSet<String>,
+    effective_roles: BTreeSet<String>,
+}
+
+fn bind_principal_term(
+    symenv: &SymEnv,
+    spec: &PrincipalSpec,
+    ws: &str,
+    dbox_rec: Option<&Term>,
+) -> std::result::Result<Term, String> {
+    let p_var = &symenv.request.principal;
+    let r_var = &symenv.request.resource;
+    let TermType::Entity { ety: p_ety } = p_var.type_of() else {
+        return Ok(Term::from(false));
+    };
+    let agent_uid = entity_uid_for("Box::Agent", &spec.agent_id)?;
+    let res_uid = entity_uid_for("Box::Resource", ws)?;
+    let role_ety = EntityTypeName::from_str("Box::Role")
+        .map_err(|e| format!("invalid Box::Role type: {e}"))?;
+
+    let mut conj = term_factory::and(
+        term_factory::eq(p_var.clone(), Term::from(agent_uid)),
+        term_factory::eq(r_var.clone(), Term::from(res_uid)),
+    );
+
+    if let Some(anc_uf) = symenv.entities.ancestors_of_type(&p_ety, &role_ety) {
+        let mut role_terms = Vec::with_capacity(spec.effective_roles.len());
+        for role_name in &spec.effective_roles {
+            let r_uid = entity_uid_for("Box::Role", role_name)?;
+            role_terms.push(Term::from(r_uid));
+        }
+        let role_set = term_factory::set_of(role_terms, TermType::Entity { ety: role_ety });
+        conj = term_factory::and(
+            conj,
+            term_factory::eq(term_factory::app(anc_uf.clone(), p_var.clone()), role_set),
+        );
+    } else if !spec.effective_roles.is_empty() {
+        return Ok(Term::from(false));
+    }
+
+    if let Some(dbox) = dbox_rec
+        && let Some(direct_roles_term) = record_field_opt(dbox, "direct_roles")
+    {
+        // direct_roles is mandatory Set<String> on DboxCtx (never Option).
+        let direct_set = term_factory::set_of(
+            spec.direct_roles
+                .iter()
+                .map(|r| Term::from(Attr::new(r))),
+            TermType::String,
+        );
+        conj = term_factory::and(conj, term_factory::eq(direct_roles_term, direct_set));
+    }
+    Ok(conj)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvActionKind {
+    FsRead,
+    FsWrite,
+    FsDelete,
+    FsMove,
+    FsOther,
+    ShellExec,
+    ShellSpawn,
+    HttpRequest,
+    NetConnect,
+    WebSocketConnect,
+    McpCall,
+    NamespacedMcp,
+    AgentMessage,
+    AgentHandoff,
+    Other,
+}
+
+fn classify_env_action(env_bundle: &CompiledEnvBundle) -> (EnvActionKind, Option<(String, String)>) {
+    let action_uid = env_bundle.env().action();
+    let ty_str = action_uid.type_name().to_string();
+    let id_str = action_uid.id().unescaped();
+    if ty_str != "Box::Action" && ty_str.ends_with("::Action") {
+        let server = ty_str.strip_suffix("::Action").unwrap_or(&ty_str).to_string();
+        return (EnvActionKind::NamespacedMcp, Some((server, id_str.to_string())));
+    }
+    if ty_str != "Box::Action" {
+        return (EnvActionKind::Other, None);
+    }
+    let kind = match id_str {
+        "fs:read" => EnvActionKind::FsRead,
+        "fs:write" => EnvActionKind::FsWrite,
+        "fs:delete" => EnvActionKind::FsDelete,
+        "fs:move" => EnvActionKind::FsMove,
+        "fs:other" => EnvActionKind::FsOther,
+        "shell:exec" => EnvActionKind::ShellExec,
+        "shell:spawn" => EnvActionKind::ShellSpawn,
+        "http:request" => EnvActionKind::HttpRequest,
+        "net:connect" => EnvActionKind::NetConnect,
+        "websocket:connect" => EnvActionKind::WebSocketConnect,
+        "mcp:call" => EnvActionKind::McpCall,
+        "agent:message" => EnvActionKind::AgentMessage,
+        "agent:handoff" => EnvActionKind::AgentHandoff,
+        _ => EnvActionKind::Other,
+    };
+    (kind, None)
+}
+
+fn match_http_selector_term(
+    input_rec: &Term,
+    method: Option<&str>,
+    host_pat: &str,
+    port: Option<i64>,
+    path_pat: &str,
+    mode: GlobApproxMode,
+) -> Term {
+    let Some(host_t) = record_field_opt(input_rec, "host") else {
+        return Term::from(false);
+    };
+    let Some(path_t) = record_field_opt(input_rec, "path") else {
+        return Term::from(false);
+    };
+    let mut cond = term_factory::and(
+        compile_registry_glob_term(&host_t, host_pat, mode),
+        compile_registry_glob_term(&path_t, path_pat, mode),
+    );
+    if let Some(m) = method {
+        if let Some(method_t) = record_field_opt(input_rec, "method") {
+            cond = term_factory::and(cond, term_factory::eq(method_t, Term::from(Attr::new(m))));
+        } else {
+            return Term::from(false);
+        }
+    }
+    if let Some(p) = port {
+        if let Some(port_t) = record_field_opt(input_rec, "port") {
+            cond = term_factory::and(cond, term_factory::eq(port_t, Term::from(p)));
+        } else {
+            return Term::from(false);
+        }
+    }
+    cond
+}
+
+fn match_net_host_port_term(
+    addr_term: &Term,
+    port_term: Option<&Term>,
+    host_pat: &str,
+    port: Option<i64>,
+    mode: GlobApproxMode,
+) -> Term {
+    let mut cond = compile_registry_glob_term(addr_term, host_pat, mode);
+    if let Some(p) = port {
+        if let Some(pt) = port_term {
+            cond = term_factory::and(cond, term_factory::eq(pt.clone(), Term::from(p)));
+        } else {
+            return Term::from(false);
+        }
+    }
+    cond
+}
+
+fn match_resource_for_env_term(
+    env_bundle: &CompiledEnvBundle,
+    res: &RegistryResourceEntry,
+    peer_var: Option<&Term>,
+    mode: GlobApproxMode,
+) -> (Term, bool) {
+    let (kind, ns_mcp) = classify_env_action(env_bundle);
+    let input_rec = get_input_rec(env_bundle.symenv());
+    let mut acc = Term::from(false);
+    let mut used_composite = false;
+
+    for raw_m in &res.matchers {
+        let Some(parsed) = parse_resource_matcher(raw_m) else {
+            continue;
+        };
+        let (hit, comp) = match (kind, &parsed) {
+            (
+                EnvActionKind::FsRead
+                | EnvActionKind::FsWrite
+                | EnvActionKind::FsDelete
+                | EnvActionKind::FsOther,
+                ParsedResourceMatcher::Fs { path },
+            ) => {
+                if let Some(inp) = input_rec.as_ref()
+                    && let Some(p_t) = record_field_opt(inp, "path")
+                {
+                    (
+                        compile_registry_glob_term(&p_t, path, mode),
+                        is_composite_glob_pattern(path),
+                    )
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::FsMove, ParsedResourceMatcher::Fs { path }) => {
+                if let Some(inp) = input_rec.as_ref()
+                    && let Some(p_t) = record_field_opt(inp, "path")
+                {
+                    let mut m = compile_registry_glob_term(&p_t, path, mode);
+                    if let Some(peer) = peer_var {
+                        m = term_factory::or(m, compile_registry_glob_term(peer, path, mode));
+                    }
+                    (m, is_composite_glob_pattern(path))
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::ShellExec, ParsedResourceMatcher::Fs { path }) => {
+                if let Some(inp) = input_rec.as_ref()
+                    && let Some(cwd_t) = record_field_opt(inp, "cwd")
+                {
+                    (
+                        compile_registry_glob_term(&cwd_t, path, mode),
+                        is_composite_glob_pattern(path),
+                    )
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::ShellSpawn, ParsedResourceMatcher::Fs { path }) => {
+                if let Some(inp) = input_rec.as_ref() {
+                    let prog_m = record_field_opt(inp, "program_path")
+                        .map(|t| compile_registry_glob_term(&t, path, mode))
+                        .unwrap_or_else(|| Term::from(false));
+                    let cwd_m = record_field_opt(inp, "cwd")
+                        .map(|t| compile_registry_glob_term(&t, path, mode))
+                        .unwrap_or_else(|| Term::from(false));
+                    (term_factory::or(prog_m, cwd_m), is_composite_glob_pattern(path))
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (
+                EnvActionKind::HttpRequest,
+                ParsedResourceMatcher::Http {
+                    method,
+                    host,
+                    port,
+                    path,
+                },
+            ) => {
+                if let Some(inp) = input_rec.as_ref() {
+                    (
+                        match_http_selector_term(inp, method.as_deref(), host, *port, path, mode),
+                        is_composite_glob_pattern(host) || is_composite_glob_pattern(path),
+                    )
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (
+                EnvActionKind::WebSocketConnect,
+                ParsedResourceMatcher::Http {
+                    method,
+                    host,
+                    port,
+                    path,
+                },
+            ) => {
+                if let Some(inp) = input_rec.as_ref() {
+                    (
+                        match_http_selector_term(inp, method.as_deref(), host, *port, path, mode),
+                        is_composite_glob_pattern(host) || is_composite_glob_pattern(path),
+                    )
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::WebSocketConnect, ParsedResourceMatcher::Net { host, port }) => {
+                if let Some(inp) = input_rec.as_ref()
+                    && let Some(host_t) = record_field_opt(inp, "host")
+                {
+                    let port_t = record_field_opt(inp, "port");
+                    (
+                        match_net_host_port_term(&host_t, port_t.as_ref(), host, *port, mode),
+                        is_composite_glob_pattern(host),
+                    )
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::NetConnect, ParsedResourceMatcher::Net { host, port }) => {
+                if let Some(inp) = input_rec.as_ref() {
+                    let port_t = record_field_opt(inp, "port");
+                    let mut m = record_field_opt(inp, "host")
+                        .map(|ht| match_net_host_port_term(&ht, port_t.as_ref(), host, *port, mode))
+                        .unwrap_or_else(|| Term::from(false));
+                    for ip_field in ["ip4", "ip6"] {
+                        if let Some(ip_opt) = record_field_opt(inp, ip_field) {
+                            let ip_hit = if matches!(ip_opt.type_of(), TermType::Option { .. }) {
+                                term_factory::and(
+                                    term_factory::is_some(ip_opt.clone()),
+                                    match_net_host_port_term(
+                                        &term_factory::option_get(ip_opt),
+                                        port_t.as_ref(),
+                                        host,
+                                        *port,
+                                        mode,
+                                    ),
+                                )
+                            } else {
+                                match_net_host_port_term(&ip_opt, port_t.as_ref(), host, *port, mode)
+                            };
+                            m = term_factory::or(m, ip_hit);
+                        }
+                    }
+                    (m, is_composite_glob_pattern(host))
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::McpCall, ParsedResourceMatcher::Mcp { server, tool }) => {
+                if let Some(inp) = input_rec.as_ref()
+                    && let Some(srv_t) = record_field_opt(inp, "server")
+                {
+                    let mut m = compile_registry_glob_term(&srv_t, server, mode);
+                    let mut comp = is_composite_glob_pattern(server);
+                    if let Some(tool_pat) = tool {
+                        comp |= is_composite_glob_pattern(tool_pat);
+                        if let Some(tool_opt) = record_field_opt(inp, "tool") {
+                            let t_hit = if matches!(tool_opt.type_of(), TermType::Option { .. }) {
+                                term_factory::and(
+                                    term_factory::is_some(tool_opt.clone()),
+                                    compile_registry_glob_term(
+                                        &term_factory::option_get(tool_opt),
+                                        tool_pat,
+                                        mode,
+                                    ),
+                                )
+                            } else {
+                                compile_registry_glob_term(&tool_opt, tool_pat, mode)
+                            };
+                            m = term_factory::and(m, t_hit);
+                        } else {
+                            m = Term::from(false);
+                        }
+                    }
+                    (m, comp)
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            (EnvActionKind::NamespacedMcp, ParsedResourceMatcher::Mcp { server, tool }) => {
+                if let Some((ref srv_name, ref tool_name)) = ns_mcp {
+                    let norm_pat = normalize_mcp_namespace(server);
+                    let norm_srv = normalize_mcp_namespace(srv_name);
+                    let ok = (registry_glob_match(server, srv_name)
+                        || registry_glob_match(&norm_pat, &norm_srv))
+                        && tool
+                            .as_deref()
+                            .is_none_or(|tp| registry_glob_match(tp, tool_name));
+                    (Term::from(ok), false)
+                } else {
+                    (Term::from(false), false)
+                }
+            }
+            _ => (Term::from(false), false),
+        };
+        if hit != Term::from(false) {
+            acc = term_factory::or(acc, hit);
+            used_composite |= comp;
+        }
+    }
+    (acc, used_composite)
+}
+
+fn match_net_addr_against_priv_endpoints(
+    addr_term: &Term,
+    port_term: Option<&Term>,
+    priv_eps: &[&RegistryResourceEntry],
+) -> Term {
+    let mut acc = Term::from(false);
+    for res in priv_eps {
+        for raw_m in &res.matchers {
+            if let Some(ParsedResourceMatcher::Net { host, port }) = parse_resource_matcher(raw_m) {
+                let hit = match_net_host_port_term(
+                    addr_term,
+                    port_term,
+                    &host,
+                    port,
+                    GlobApproxMode::UnderApproxAllowlist,
+                );
+                acc = term_factory::or(acc, hit);
+            }
+        }
+    }
+    acc
+}
+
+fn allowed_priv_endpoint_term(
+    env_bundle: &CompiledEnvBundle,
+    priv_eps: &[&RegistryResourceEntry],
+) -> Term {
+    let (kind, _) = classify_env_action(env_bundle);
+    if kind == EnvActionKind::NetConnect {
+        let Some(inp) = get_input_rec(env_bundle.symenv()) else {
+            return Term::from(false);
+        };
+        let port_t = record_field_opt(&inp, "port");
+        let host_ok = record_field_opt(&inp, "host")
+            .map(|ht| match_net_addr_against_priv_endpoints(&ht, port_t.as_ref(), priv_eps))
+            .unwrap_or_else(|| Term::from(false));
+        let mut conj = host_ok;
+        for ip_field in ["ip4", "ip6"] {
+            if let Some(ip_opt) = record_field_opt(&inp, ip_field) {
+                let ok = if matches!(ip_opt.type_of(), TermType::Option { .. }) {
+                    term_factory::or(
+                        term_factory::not(term_factory::is_some(ip_opt.clone())),
+                        match_net_addr_against_priv_endpoints(
+                            &term_factory::option_get(ip_opt),
+                            port_t.as_ref(),
+                            priv_eps,
+                        ),
+                    )
+                } else {
+                    match_net_addr_against_priv_endpoints(&ip_opt, port_t.as_ref(), priv_eps)
+                };
+                conj = term_factory::and(conj, ok);
+            }
+        }
+        return conj;
+    }
+
+    let mut acc = Term::from(false);
+    for res in priv_eps {
+        let (m, _) =
+            match_resource_for_env_term(env_bundle, res, None, GlobApproxMode::UnderApproxAllowlist);
+        acc = term_factory::or(acc, m);
+    }
+    acc
+}
+
+#[derive(Debug, Clone)]
+struct CompositeTagAnchor {
+    anchor_id: String,
+    tag: String,
+    tag_kind: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ThetaRegOutput {
+    asserts: Vec<Term>,
+    dbox_rec: Option<Term>,
+    composite_tag_anchors: Vec<CompositeTagAnchor>,
+    has_composite: bool,
+}
+
+fn build_theta_reg_asserts(
+    env_bundle: &CompiledEnvBundle,
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    peer_var: Option<&Term>,
+    anchor_prefix: Option<&str>,
+) -> ThetaRegOutput {
+    let mut out = ThetaRegOutput::default();
+    let Some(dbox_rec) = get_dbox_rec(env_bundle.symenv(), &mut out.asserts) else {
+        return out;
+    };
+    out.dbox_rec = Some(dbox_rec.clone());
+
+    // Align with runtime `dbox-proto::WorldClassifier`: all enabled resources contribute static
+    // `res_tags` / `res_conf` / `res_integ` globally regardless of `res.workspace`.
+    let _ = ws;
+    let ws_resources: Vec<&RegistryResourceEntry> =
+        reg.resources.iter().filter(|r| r.enabled).collect();
+
+    type TagGroupPred = (&'static str, fn(&str) -> bool);
+    let tag_groups: [TagGroupPred; 3] = [
+        ("res_tags", |t| t.starts_with("res:")),
+        ("res_conf", |t| {
+            t.starts_with("secret:") || t.starts_with("meta:")
+        }),
+        ("res_integ", |t| t.starts_with("untrusted:")),
+    ];
+
+    let mut anchor_idx = 0usize;
+    for (field_name, pred) in tag_groups {
+        let Some(raw_field) = record_field_opt(&dbox_rec, field_name) else {
+            continue;
+        };
+        // Only Option fields (res_tags?, res_conf?, res_integ?) get is_some + option_get.
+        let set_term = unwrap_opt_if_needed(raw_field, &mut out.asserts);
+
+        let mut tags: BTreeSet<String> = BTreeSet::new();
+        for res in &ws_resources {
+            for t in &res.tags {
+                if pred(t) {
+                    tags.insert(t.clone());
+                }
+            }
+        }
+
+        for tag in &tags {
+            let mut trig_over = Term::from(false);
+            let mut trig_under = Term::from(false);
+            let mut tag_is_composite = false;
+            for res in &ws_resources {
+                if !res.tags.iter().any(|t| t == tag) {
+                    continue;
+                }
+                let (m_over, comp) = match_resource_for_env_term(
+                    env_bundle,
+                    res,
+                    peer_var,
+                    GlobApproxMode::OverApproxTarget,
+                );
+                trig_over = term_factory::or(trig_over, m_over);
+                if comp {
+                    tag_is_composite = true;
+                    let (m_under, _) = match_resource_for_env_term(
+                        env_bundle,
+                        res,
+                        peer_var,
+                        GlobApproxMode::UnderApproxAllowlist,
+                    );
+                    trig_under = term_factory::or(trig_under, m_under);
+                } else {
+                    let (m_exact, _) = match_resource_for_env_term(
+                        env_bundle,
+                        res,
+                        peer_var,
+                        GlobApproxMode::UnderApproxAllowlist,
+                    );
+                    trig_under = term_factory::or(trig_under, m_exact);
+                }
+            }
+
+            let mem = term_factory::set_member(Term::from(Attr::new(tag)), set_term.clone());
+            if tag_is_composite {
+                out.has_composite = true;
+                // Sound sandwich: trig_under => mem && mem => trig_over.
+                out.asserts
+                    .push(term_factory::or(term_factory::not(trig_under), mem.clone()));
+                out.asserts
+                    .push(term_factory::or(term_factory::not(mem.clone()), trig_over));
+                if let Some(pfx) = anchor_prefix {
+                    let anchor_id = format!("{pfx}_tag_{anchor_idx}");
+                    anchor_idx += 1;
+                    let anchor_t = Term::Var(TermVar {
+                        id: anchor_id.clone().into(),
+                        ty: TermType::Bool,
+                    });
+                    out.asserts.push(term_factory::eq(anchor_t, mem));
+                    out.composite_tag_anchors.push(CompositeTagAnchor {
+                        anchor_id,
+                        tag: tag.clone(),
+                        tag_kind: field_name,
+                    });
+                }
+            } else {
+                out.asserts.push(term_factory::eq(mem, trig_over));
+            }
+        }
+
+        let universe = term_factory::set_of(
+            tags.iter().map(|t| Term::from(Attr::new(t))),
+            TermType::String,
+        );
+        out.asserts.push(term_factory::set_subset(set_term, universe));
+    }
+
+    out
+}
+
+fn make_fs_move_peer_var(env_bundle: &CompiledEnvBundle, extra_asserts: &mut Vec<Term>) -> Option<Term> {
+    let (kind, _) = classify_env_action(env_bundle);
+    if kind != EnvActionKind::FsMove {
+        return None;
+    }
+    let peer = Term::Var(TermVar {
+        id: "__pp_fs_move_peer".into(),
+        ty: TermType::String,
+    });
+    extra_asserts.push(starts_with_slash_or_tilde_term(&peer));
+    Some(peer)
+}
+
+fn render_top_level_items(items: &[TopLevelItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if let Some(comment) = &item.comment {
+            let _ = writeln!(out, "; {comment}");
+        }
+        let _ = writeln!(out, "{}", item.expr.render());
+    }
+    out
+}
+
+fn decode_extracted_smt_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    decode_smt_string(inner)
+}
+
+fn smt_fs_resource_match_expr(
+    res: &RegistryResourceEntry,
+    path_smts: &[&str],
+) -> Option<String> {
+    let mut disjs = Vec::new();
+    for raw_m in &res.matchers {
+        if let Some(ParsedResourceMatcher::Fs { path }) = parse_resource_matcher(raw_m) {
+            let re = registry_glob_to_smt_regex(&path)?;
+            for &p_smt in path_smts {
+                disjs.push(format!("(str.in_re {p_smt} {re})"));
+            }
+        }
+    }
+    if disjs.is_empty() {
+        Some("false".to_string())
+    } else if disjs.len() == 1 {
+        Some(disjs.remove(0))
+    } else {
+        Some(format!("(or {})", disjs.join(" ")))
+    }
+}
+
+struct SmtEnvFieldNames<'a> {
+    primary_path: Option<&'a str>,
+    peer_path: Option<&'a str>,
+    host: Option<&'a str>,
+    path_url: Option<&'a str>,
+    port: Option<&'a str>,
+    method: Option<&'a str>,
+    ip4: Option<&'a str>,
+    ip6: Option<&'a str>,
+    cwd: Option<&'a str>,
+    prog: Option<&'a str>,
+}
+
+fn smt_resource_match_for_env_expr(
+    env_bundle: &CompiledEnvBundle,
+    res: &RegistryResourceEntry,
+    fields: &SmtEnvFieldNames<'_>,
+) -> Option<String> {
+    let (kind, _) = classify_env_action(env_bundle);
+    let mut disjs = Vec::new();
+    for raw_m in &res.matchers {
+        let Some(parsed) = parse_resource_matcher(raw_m) else {
+            continue;
+        };
+        let expr = match (kind, &parsed) {
+            (
+                EnvActionKind::FsRead
+                | EnvActionKind::FsWrite
+                | EnvActionKind::FsDelete
+                | EnvActionKind::FsOther,
+                ParsedResourceMatcher::Fs { path },
+            ) => {
+                let p = fields.primary_path?;
+                let re = registry_glob_to_smt_regex(path)?;
+                format!("(str.in_re {p} {re})")
+            }
+            (EnvActionKind::FsMove, ParsedResourceMatcher::Fs { path }) => {
+                let p = fields.primary_path?;
+                let re = registry_glob_to_smt_regex(path)?;
+                if let Some(peer) = fields.peer_path {
+                    format!("(or (str.in_re {p} {re}) (str.in_re {peer} {re}))")
+                } else {
+                    format!("(str.in_re {p} {re})")
+                }
+            }
+            (EnvActionKind::ShellExec, ParsedResourceMatcher::Fs { path }) => {
+                let cwd = fields.cwd?;
+                let re = registry_glob_to_smt_regex(path)?;
+                format!("(str.in_re {cwd} {re})")
+            }
+            (EnvActionKind::ShellSpawn, ParsedResourceMatcher::Fs { path }) => {
+                let prog = fields.prog?;
+                let cwd = fields.cwd?;
+                let re = registry_glob_to_smt_regex(path)?;
+                format!("(or (str.in_re {prog} {re}) (str.in_re {cwd} {re}))")
+            }
+            (
+                EnvActionKind::HttpRequest | EnvActionKind::WebSocketConnect,
+                ParsedResourceMatcher::Http {
+                    method,
+                    host,
+                    port,
+                    path,
+                },
+            ) => {
+                let h = fields.host?;
+                let u = fields.path_url?;
+                let h_re = registry_glob_to_smt_regex(host)?;
+                let u_re = registry_glob_to_smt_regex(path)?;
+                let mut parts = vec![
+                    format!("(str.in_re {h} {h_re})"),
+                    format!("(str.in_re {u} {u_re})"),
+                ];
+                if let Some(m) = method
+                    && let Some(ms) = fields.method
+                {
+                    parts.push(format!("(= {ms} \"{}\")", encode_smt_string(m)));
+                }
+                if let Some(pt) = port
+                    && let Some(ps) = fields.port
+                {
+                    parts.push(format!("(= {ps} (_ bv{} 64))", (*pt as u64)));
+                }
+                format!("(and {})", parts.join(" "))
+            }
+            (EnvActionKind::WebSocketConnect, ParsedResourceMatcher::Net { host, port }) => {
+                let h = fields.host?;
+                let h_re = registry_glob_to_smt_regex(host)?;
+                let mut parts = vec![format!("(str.in_re {h} {h_re})")];
+                if let Some(pt) = port
+                    && let Some(ps) = fields.port
+                {
+                    parts.push(format!("(= {ps} (_ bv{} 64))", (*pt as u64)));
+                }
+                if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    format!("(and {})", parts.join(" "))
+                }
+            }
+            (EnvActionKind::NetConnect, ParsedResourceMatcher::Net { host, port }) => {
+                let h = fields.host?;
+                let h_re = registry_glob_to_smt_regex(host)?;
+                let mut addr_disjs = vec![format!("(str.in_re {h} {h_re})")];
+                if let Some(i4) = fields.ip4 {
+                    addr_disjs.push(format!("(and (not (= {i4} \"\")) (str.in_re {i4} {h_re}))"));
+                }
+                if let Some(i6) = fields.ip6 {
+                    addr_disjs.push(format!("(and (not (= {i6} \"\")) (str.in_re {i6} {h_re}))"));
+                }
+                let addr_expr = if addr_disjs.len() == 1 {
+                    addr_disjs.remove(0)
+                } else {
+                    format!("(or {})", addr_disjs.join(" "))
+                };
+                if let Some(pt) = port
+                    && let Some(ps) = fields.port
+                {
+                    format!("(and {addr_expr} (= {ps} (_ bv{} 64)))", (*pt as u64))
+                } else {
+                    addr_expr
+                }
+            }
+            _ => continue,
+        };
+        disjs.push(expr);
+    }
+    if disjs.is_empty() {
+        Some("false".to_string())
+    } else if disjs.len() == 1 {
+        Some(disjs.remove(0))
+    } else {
+        Some(format!("(or {})", disjs.join(" ")))
+    }
+}
+
+fn emit_composite_tag_exact_assertions(
+    frame: &mut SmtFrame,
+    anchors: &[CompositeTagAnchor],
+    index: &grimsel_symcc::sexpr::CedarScriptIndex,
+    ws_resources: &[&RegistryResourceEntry],
+    path_smts: &[&str],
+) -> std::result::Result<(), String> {
+    for anc in anchors {
+        let Some((anc_smt, _)) = index.var_smt(&anc.anchor_id) else {
+            return Err(format!("missing composite tag anchor `{}`", anc.anchor_id));
+        };
+        let mut disjs = Vec::new();
+        for res in ws_resources {
+            if !res.tags.iter().any(|t| t == &anc.tag) {
+                continue;
+            }
+            let Some(m_expr) = smt_fs_resource_match_expr(res, path_smts) else {
+                return Err(format!(
+                    "pattern on resource `{}` contains code point unsupported by SMT-LIB regex",
+                    res.id
+                ));
+            };
+            if m_expr != "false" {
+                disjs.push(m_expr);
+            }
+        }
+        let rhs = if disjs.is_empty() {
+            "false".to_string()
+        } else if disjs.len() == 1 {
+            disjs.remove(0)
+        } else {
+            format!("(or {})", disjs.join(" "))
+        };
+        let _ = anc.tag_kind;
+        frame
+            .extension_script
+            .push(format!("(assert (= {anc_smt} {rhs}))"));
+    }
+    Ok(())
+}
+
+/// Synthesizes realizable multi-wildcard agent intersection witnesses for `ws` via `cvc5`
+/// string regex solving, excluding exact registered IDs and policy literal IDs.
+async fn synthesize_wildcard_intersection_principals(
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    exact_ids: &BTreeSet<String>,
+    policy_literals: &BTreeSet<String>,
+    config: &AnalysisConfig,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<PrincipalSpec>, bool)> {
+    let wildcards: Vec<(&RegistryAgentEntry, BTreeSet<String>)> = reg
+        .agents
+        .iter()
+        .filter(|a| is_wildcard_agent_id(&a.id))
+        .map(|a| (a, a.direct_roles_for_workspace(Some(ws))))
+        .collect();
+    if wildcards.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    let mut excluded: BTreeSet<String> = exact_ids.clone();
+    excluded.extend(policy_literals.iter().cloned());
+
+    let mut regexes = Vec::with_capacity(wildcards.len());
+    for (a, _) in &wildcards {
+        match registry_glob_to_smt_regex(&a.id) {
+            Some(re) => regexes.push(re),
+            None => {
+                warnings.push(format!(
+                    "Wildcard agent pattern `{}` contains Unicode > U+2FFFF; falling back to over-approximate intersection check",
+                    a.id
+                ));
+                return Ok((Vec::new(), true));
+            }
+        }
+    }
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+    let empty_base = CompiledBaseScript::compile("")?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+
+    let mut blocked_signatures: Vec<Vec<bool>> = Vec::new();
+    let mut by_effective_roles: BTreeMap<BTreeSet<String>, PrincipalSpec> = BTreeMap::new();
+    let max_iters = 64usize;
+    let mut overflow = false;
+
+    // For large wildcard sets (> 6), let callers run the single over-approx check first and
+    // invoke `check_role_subset_realizable_by_wildcards` on demand.
+    if wildcards.len() > 6 {
+        proxy.clean_up().await;
+        return Ok((Vec::new(), true));
+    }
+
+    for iter in 0..max_iters {
+        let mut frame = proxy.begin_frame();
+        frame
+            .extension_script
+            .push("(declare-const __pp_w String)".to_string());
+        frame
+            .extension_script
+            .push("(assert (not (= __pp_w \"\")))".to_string());
+        for ex in &excluded {
+            if ex.chars().all(|c| (c as u32) <= 0x2_FFFF) {
+                frame.extension_script.push(format!(
+                    "(assert (not (= __pp_w \"{}\")))",
+                    encode_smt_string(ex)
+                ));
+            }
+        }
+        let mut b_names = Vec::with_capacity(regexes.len());
+        for (i, re) in regexes.iter().enumerate() {
+            let b = format!("__pp_wm_{i}");
+            frame
+                .extension_script
+                .push(format!("(declare-const {b} Bool)"));
+            frame
+                .extension_script
+                .push(format!("(assert (= {b} (str.in_re __pp_w {re})))"));
+            b_names.push(b);
+        }
+        frame
+            .extension_script
+            .push(format!("(assert (or {}))", b_names.join(" ")));
+        for sig in &blocked_signatures {
+            let terms: Vec<String> = sig
+                .iter()
+                .enumerate()
+                .map(|(i, &hit)| {
+                    if hit {
+                        b_names[i].clone()
+                    } else {
+                        format!("(not {})", b_names[i])
+                    }
+                })
+                .collect();
+            frame
+                .extension_script
+                .push(format!("(assert (not (and {})))", terms.join(" ")));
+        }
+        frame.value_queries.push("__pp_w".to_string());
+
+        match proxy.execute_compiled_frame(&empty_base, &frame).await? {
+            ProxyCheckResult::Unsat { .. } => break,
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
+                let Some((_, raw_w)) = extracted_values.iter().find(|(k, _)| k == "__pp_w") else {
+                    overflow = true;
+                    break;
+                };
+                let witness_id = decode_extracted_smt_string(raw_w);
+                let sig: Vec<bool> = wildcards
+                    .iter()
+                    .map(|(a, _)| registry_glob_match(&a.id, &witness_id))
+                    .collect();
+                if !sig.iter().any(|&b| b) {
+                    warnings.push(format!(
+                        "Wildcard witness synthesis produced inconsistent match for `{witness_id}`"
+                    ));
+                    overflow = true;
+                    break;
+                }
+                let mut seed_roles = BTreeSet::new();
+                for (i, &hit) in sig.iter().enumerate() {
+                    if hit {
+                        seed_roles.extend(wildcards[i].1.iter().cloned());
+                    }
+                }
+                let (eff_roles, _) =
+                    reg.expand_effective_roles(seed_roles.iter().map(String::as_str));
+                by_effective_roles
+                    .entry(eff_roles.clone())
+                    .and_modify(|existing| {
+                        let better = (witness_id.len(), &witness_id)
+                            < (existing.agent_id.len(), &existing.agent_id);
+                        if better {
+                            existing.agent_id = witness_id.clone();
+                            existing.label = witness_id.clone();
+                        }
+                    })
+                    .or_insert_with(|| PrincipalSpec {
+                        label: witness_id.clone(),
+                        agent_id: witness_id,
+                        direct_roles: BTreeSet::new(),
+                        effective_roles: eff_roles,
+                    });
+                blocked_signatures.push(sig);
+                if iter + 1 == max_iters {
+                    overflow = true;
+                }
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                warnings.push(format!(
+                    "Wildcard intersection synthesis returned unknown in workspace `{ws}`: {reason}"
+                ));
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    proxy.clean_up().await;
+    Ok((by_effective_roles.into_values().collect(), overflow))
+}
+
+async fn check_role_subset_realizable_by_wildcards(
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    required_roles: &BTreeSet<String>,
+    exact_ids: &BTreeSet<String>,
+    policy_literals: &BTreeSet<String>,
+    config: &AnalysisConfig,
+) -> Result<Option<String>> {
+    let wildcards: Vec<(&RegistryAgentEntry, BTreeSet<String>)> = reg
+        .agents
+        .iter()
+        .filter(|a| is_wildcard_agent_id(&a.id))
+        .map(|a| {
+            let seeds = a.direct_roles_for_workspace(Some(ws));
+            let (eff, _) = reg.expand_effective_roles(seeds.iter().map(String::as_str));
+            (a, eff)
+        })
+        .collect();
+    if wildcards.is_empty() {
+        return Ok(None);
+    }
+    let mut regexes = Vec::with_capacity(wildcards.len());
+    for (a, _) in &wildcards {
+        if let Some(re) = registry_glob_to_smt_regex(&a.id) {
+            regexes.push(re);
+        } else {
+            return Ok(Some("<wildcard-overapprox>".to_string()));
+        }
+    }
+    let mut excluded: BTreeSet<String> = exact_ids.clone();
+    excluded.extend(policy_literals.iter().cloned());
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(config)?;
+    let empty_base = CompiledBaseScript::compile("")?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let mut frame = proxy.begin_frame();
+    frame
+        .extension_script
+        .push("(declare-const __pp_rw String)".to_string());
+    frame
+        .extension_script
+        .push("(assert (not (= __pp_rw \"\")))".to_string());
+    for ex in &excluded {
+        if ex.chars().all(|c| (c as u32) <= 0x2_FFFF) {
+            frame.extension_script.push(format!(
+                "(assert (not (= __pp_rw \"{}\")))",
+                encode_smt_string(ex)
+            ));
+        }
+    }
+    let mut b_names = Vec::with_capacity(regexes.len());
+    for (i, re) in regexes.iter().enumerate() {
+        let b = format!("__pp_rwm_{i}");
+        frame
+            .extension_script
+            .push(format!("(declare-const {b} Bool)"));
+        frame
+            .extension_script
+            .push(format!("(assert (= {b} (str.in_re __pp_rw {re})))"));
+        b_names.push(b);
+    }
+    frame
+        .extension_script
+        .push(format!("(assert (or {}))", b_names.join(" ")));
+    for req_role in required_roles {
+        let providers: Vec<String> = wildcards
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, eff))| eff.contains(req_role))
+            .map(|(i, _)| b_names[i].clone())
+            .collect();
+        if providers.is_empty() {
+            proxy.clean_up().await;
+            return Ok(None);
+        }
+        frame
+            .extension_script
+            .push(format!("(assert (or {}))", providers.join(" ")));
+    }
+    frame.value_queries.push("__pp_rw".to_string());
+    let res = match proxy.execute_compiled_frame(&empty_base, &frame).await? {
+        ProxyCheckResult::Sat {
+            extracted_values, ..
+        } => extracted_values
+            .into_iter()
+            .find(|(k, _)| k == "__pp_rw")
+            .map(|(_, v)| decode_extracted_smt_string(&v)),
+        ProxyCheckResult::Unsat { .. } => None,
+        ProxyCheckResult::Unknown { .. } => Some("<wildcard-unknown>".to_string()),
+    };
+    proxy.clean_up().await;
+    Ok(res)
+}
+
+async fn solve_private_plane_query_via_proxy(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    asserts: Vec<Term>,
+    config: &AnalysisConfig,
+    peer_var_present: bool,
+) -> Result<CheckOutcome> {
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let dec = env_bundle.decision_term(DecisionMode::HostStrict);
+    if *dec == Term::from(false) {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &pp_config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            )
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+        });
+    }
+    let mut full_asserts = Vec::with_capacity(asserts.len() + 2);
+    let allow_var = Term::Var(TermVar {
+        id: "dw_anchor_pp_q_allow".into(),
+        ty: TermType::Bool,
+    });
+    full_asserts.push(term_factory::eq(allow_var.clone(), dec.clone()));
+    full_asserts.push(allow_var);
+    for a in asserts {
+        if a == Term::from(false) {
+            return Ok(CheckOutcome::Proved {
+                scope: ProofScope::from_config(
+                    &pp_config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                )
+                .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+            });
+        }
+        full_asserts.push(a);
+    }
+
+    let cap = capture_cedar_block(
+        env_bundle.build_query_asserts(full_asserts.clone()),
+        env_bundle.symenv(),
+    )
+    .await?;
+    if let Some(reason) = cap.short_circuited_unsupported {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
+    if cap.short_circuited_unsat {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &pp_config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            ),
+        });
+    }
+
+    let mut builtins = BTreeSet::new();
+    let items = rename_cedar_block(&cap.items, "ppq_", &mut builtins);
+    let index = index_cedar_items_with_schema(&items, bundle.augmented_schema().as_ref());
+    let base = CompiledBaseScript::compile(&render_top_level_items(&items))?;
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(&pp_config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let mut frame = proxy.begin_frame();
+    let peer_smt = if peer_var_present {
+        index.var_smt("__pp_fs_move_peer").map(|(s, _)| s.to_string())
+    } else {
+        None
+    };
+    if let Some(ref ps) = peer_smt {
+        frame.value_queries.push(ps.clone());
+    }
+    let res = proxy.execute_compiled_frame(&base, &frame).await?;
+    proxy.clean_up().await;
+
+    let tier = if bundle.executable_leaves().is_empty() {
+        TierLevel::Tier0ZeroHistory
+    } else {
+        TierLevel::Tier1AbstractOver
+    };
+    let scope = ProofScope::from_config(&pp_config, ProviderModelTier::None, tier);
+    match res {
+        ProxyCheckResult::Unsat { .. } => Ok(CheckOutcome::Proved { scope }),
+        ProxyCheckResult::Sat {
+            extracted_values, ..
+        } => {
+            if !bundle.executable_leaves().is_empty() {
+                let mut subst_asserts = full_asserts;
+                if let Some(ref ps) = peer_smt
+                    && let Some((_, raw_v)) = extracted_values.iter().find(|(k, _)| k == ps)
+                {
+                    let peer_val = decode_extracted_smt_string(raw_v);
+                    let peer_lit = Term::from(Attr::new(&peer_val));
+                    let peer_tv = TermVar {
+                        id: "__pp_fs_move_peer".into(),
+                        ty: TermType::String,
+                    };
+                    let mut rep = BTreeMap::new();
+                    rep.insert(peer_tv, peer_lit);
+                    subst_asserts = subst_asserts
+                        .into_iter()
+                        .map(|t| subst_vars_in_term(&t, &rep))
+                        .collect();
+                }
+                let mut conj = dec.clone();
+                for a in subst_asserts {
+                    conj = term_factory::and(conj, a);
+                }
+                let q_exact = CustomEnvQuery {
+                    target_terms: vec![conj],
+                    mode: EnvQueryMode::ExactOrBounded,
+                    expected_decision: Some(DecisionKind::Allow),
+                    expect_error: false,
+                    expected_leaves: BTreeMap::new(),
+                };
+                return solve_env_custom_query(bundle, env_bundle, &q_exact, &pp_config).await;
+            }
+            let detail = peer_smt
+                .as_ref()
+                .and_then(|ps| extracted_values.iter().find(|(k, _)| k == ps))
+                .map(|(_, v)| format!(" (peer `{}`)", decode_extracted_smt_string(v)))
+                .unwrap_or_default();
+            Ok(CheckOutcome::SymbolicSat {
+                scope,
+                required_len: 0,
+                reason: format!("satisfiable violation on `{}`{detail}", env_bundle.env_summary().action),
+                witness: None,
+            })
+        }
+        ProxyCheckResult::Unknown { reason } => Ok(CheckOutcome::Unknown { reason }),
+    }
+}
+
+async fn solve_private_plane_query(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    asserts: Vec<Term>,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    if classify_env_action(env_bundle).0 == EnvActionKind::FsMove {
+        return solve_private_plane_query_via_proxy(bundle, env_bundle, asserts, config, true)
+            .await;
+    }
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let dec = env_bundle.decision_term(DecisionMode::HostStrict);
+    if *dec == Term::from(false) {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &pp_config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            )
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+        });
+    }
+    let mut conj = dec.clone();
+    for a in asserts {
+        if a == Term::from(false) {
+            return Ok(CheckOutcome::Proved {
+                scope: ProofScope::from_config(
+                    &pp_config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                )
+                .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+            });
+        }
+        conj = term_factory::and(conj, a);
+    }
+    let q_tier1 = CustomEnvQuery {
+        target_terms: vec![conj.clone()],
+        mode: EnvQueryMode::OverApproxTier1,
+        expected_decision: None,
+        expect_error: false,
+        expected_leaves: BTreeMap::new(),
+    };
+    let outcome = solve_env_custom_query(bundle, env_bundle, &q_tier1, &pp_config).await?;
+    match &outcome {
+        CheckOutcome::Proved { .. } => Ok(outcome),
+        CheckOutcome::Counterexample { .. } | CheckOutcome::SymbolicSat { .. }
+            if !bundle.executable_leaves().is_empty() =>
+        {
+            let q_exact = CustomEnvQuery {
+                target_terms: vec![conj],
+                mode: EnvQueryMode::ExactOrBounded,
+                expected_decision: Some(DecisionKind::Allow),
+                expect_error: false,
+                expected_leaves: BTreeMap::new(),
+            };
+            solve_env_custom_query(bundle, env_bundle, &q_exact, &pp_config).await
+        }
+        _ => Ok(outcome),
+    }
+}
+
+/// Refines a SAT result involving composite glob patterns using exact SMT-LIB2 `str.in_re`.
+#[allow(clippy::too_many_arguments)]
+async fn refine_composite_target_with_smt_regex(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    principal: &PrincipalSpec,
+    target_res: &RegistryResourceEntry,
+    config: &AnalysisConfig,
+) -> Result<CheckOutcome> {
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let dec = env_bundle.decision_term(DecisionMode::HostStrict);
+    if *dec == Term::from(false) {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &pp_config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            )
+            .with_bound_certificate(Some(BoundCertificate::ZeroHistory)),
+        });
+    }
+
+    let mut asserts = Vec::new();
+    let allow_var = Term::Var(TermVar {
+        id: "dw_anchor_pp_comp_allow".into(),
+        ty: TermType::Bool,
+    });
+    asserts.push(term_factory::eq(allow_var.clone(), dec.clone()));
+    asserts.push(allow_var);
+
+    let peer_var = make_fs_move_peer_var(env_bundle, &mut asserts);
+    let theta = build_theta_reg_asserts(env_bundle, reg, ws, peer_var.as_ref(), Some("dw_anchor_pp_comp"));
+    asserts.extend(theta.asserts);
+    let p_bind = bind_principal_term(env_bundle.symenv(), principal, ws, theta.dbox_rec.as_ref())
+        .map_err(Error::ConfigParse)?;
+    asserts.push(p_bind);
+
+    let (target_over, _) = match_resource_for_env_term(
+        env_bundle,
+        target_res,
+        peer_var.as_ref(),
+        GlobApproxMode::OverApproxTarget,
+    );
+    asserts.push(target_over);
+
+    // Anchor input fields used by SMT regex matching.
+    let mut anchor_field = |name: &str, term: Option<Term>, is_opt_str: bool| -> Option<String> {
+        let t = term?;
+        let aid = format!("dw_anchor_pp_comp_{name}");
+        if is_opt_str && matches!(t.type_of(), TermType::Option { .. }) {
+            let v = Term::Var(TermVar {
+                id: aid.clone().into(),
+                ty: TermType::String,
+            });
+            let expr = term_factory::ite(
+                term_factory::is_some(t.clone()),
+                term_factory::option_get(t),
+                Term::from(Attr::new("")),
+            );
+            asserts.push(term_factory::eq(v, expr));
+            Some(aid)
+        } else {
+            let ty = t.type_of();
+            let v = Term::Var(TermVar {
+                id: aid.clone().into(),
+                ty,
+            });
+            asserts.push(term_factory::eq(v, t));
+            Some(aid)
+        }
+    };
+
+    let inp = get_input_rec(env_bundle.symenv());
+    let primary_path_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("path", record_field_opt(i, "path"), false));
+    let peer_path_aid = anchor_field("peer", peer_var.clone(), false);
+    let host_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("host", record_field_opt(i, "host"), false));
+    let url_path_aid = primary_path_aid.clone();
+    let port_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("port", record_field_opt(i, "port"), false));
+    let method_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("method", record_field_opt(i, "method"), false));
+    let ip4_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("ip4", record_field_opt(i, "ip4"), true));
+    let ip6_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("ip6", record_field_opt(i, "ip6"), true));
+    let cwd_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("cwd", record_field_opt(i, "cwd"), false));
+    let prog_aid = inp
+        .as_ref()
+        .and_then(|i| anchor_field("prog", record_field_opt(i, "program_path"), false));
+
+    let cap = capture_cedar_block(env_bundle.build_query_asserts(asserts), env_bundle.symenv()).await?;
+    if let Some(reason) = cap.short_circuited_unsupported {
+        return Ok(CheckOutcome::Unknown { reason });
+    }
+    if cap.short_circuited_unsat {
+        return Ok(CheckOutcome::Proved {
+            scope: ProofScope::from_config(
+                &pp_config,
+                ProviderModelTier::None,
+                TierLevel::Tier0ZeroHistory,
+            ),
+        });
+    }
+
+    let mut builtins = BTreeSet::new();
+    let items = rename_cedar_block(&cap.items, "cmp_", &mut builtins);
+    let index = index_cedar_items_with_schema(&items, bundle.augmented_schema().as_ref());
+    let base = CompiledBaseScript::compile(&render_top_level_items(&items))?;
+
+    let lookup = |opt: &Option<String>| -> Option<String> {
+        opt.as_ref()
+            .and_then(|id| index.var_smt(id))
+            .map(|(s, _)| s.to_string())
+    };
+    let p_smt = lookup(&primary_path_aid);
+    let peer_smt = lookup(&peer_path_aid);
+    let h_smt = lookup(&host_aid);
+    let u_smt = lookup(&url_path_aid);
+    let port_smt = lookup(&port_aid);
+    let method_smt = lookup(&method_aid);
+    let ip4_smt = lookup(&ip4_aid);
+    let ip6_smt = lookup(&ip6_aid);
+    let cwd_smt = lookup(&cwd_aid);
+    let prog_smt = lookup(&prog_aid);
+
+    let smt_fields = SmtEnvFieldNames {
+        primary_path: p_smt.as_deref(),
+        peer_path: peer_smt.as_deref(),
+        host: h_smt.as_deref(),
+        path_url: u_smt.as_deref(),
+        port: port_smt.as_deref(),
+        method: method_smt.as_deref(),
+        ip4: ip4_smt.as_deref(),
+        ip6: ip6_smt.as_deref(),
+        cwd: cwd_smt.as_deref(),
+        prog: prog_smt.as_deref(),
+    };
+    let Some(target_re_expr) =
+        smt_resource_match_for_env_expr(env_bundle, target_res, &smt_fields)
+    else {
+        return Ok(CheckOutcome::Unknown {
+            reason: format!(
+                "composite glob on resource `{}` contains code point unsupported by SMT-LIB regex",
+                target_res.id
+            ),
+        });
+    };
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(&pp_config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+    let mut frame = proxy.begin_frame();
+    frame
+        .extension_script
+        .push(format!("(assert {target_re_expr})"));
+
+    let ws_resources: Vec<&RegistryResourceEntry> =
+        reg.resources.iter().filter(|r| r.enabled).collect();
+    if !theta.composite_tag_anchors.is_empty() {
+        let mut path_smts = Vec::new();
+        if let Some(ref s) = p_smt {
+            path_smts.push(s.as_str());
+        }
+        if let Some(ref s) = peer_smt {
+            path_smts.push(s.as_str());
+        }
+        if let Err(err) = emit_composite_tag_exact_assertions(
+            &mut frame,
+            &theta.composite_tag_anchors,
+            &index,
+            &ws_resources,
+            &path_smts,
+        ) {
+            proxy.clean_up().await;
+            return Ok(CheckOutcome::Unknown { reason: err });
+        }
+    }
+
+    let tier = if bundle.executable_leaves().is_empty() {
+        TierLevel::Tier0ZeroHistory
+    } else {
+        TierLevel::Tier1AbstractOver
+    };
+    let scope = ProofScope::from_config(&pp_config, ProviderModelTier::None, tier);
+    let outcome = match proxy.execute_compiled_frame(&base, &frame).await? {
+        ProxyCheckResult::Unsat { .. } => CheckOutcome::Proved { scope },
+        ProxyCheckResult::Sat { .. } => CheckOutcome::SymbolicSat {
+            scope,
+            required_len: 0,
+            reason: format!(
+                "exact regex refinement confirmed access by `{}` to `{}`",
+                principal.label, target_res.id
+            ),
+            witness: None,
+        },
+        ProxyCheckResult::Unknown { reason } => CheckOutcome::Unknown { reason },
+    };
+    proxy.clean_up().await;
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_p2_overapprox_wildcards_for_env(
+    bundle: &CompiledDogwoodBundle,
+    env_bundle: &CompiledEnvBundle,
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    target_res: &RegistryResourceEntry,
+    exact_ids: &BTreeSet<String>,
+    policy_literals: &BTreeSet<String>,
+    config: &AnalysisConfig,
+) -> Result<(CheckOutcome, Option<String>)> {
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let dec = env_bundle.decision_term(DecisionMode::HostStrict);
+    if *dec == Term::from(false) {
+        return Ok((
+            CheckOutcome::Proved {
+                scope: ProofScope::from_config(
+                    &pp_config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                ),
+            },
+            None,
+        ));
+    }
+    let (probe_match, _) = match_resource_for_env_term(
+        env_bundle,
+        target_res,
+        None,
+        GlobApproxMode::OverApproxTarget,
+    );
+    if probe_match == Term::from(false) && classify_env_action(env_bundle).0 != EnvActionKind::FsMove
+    {
+        return Ok((
+            CheckOutcome::Proved {
+                scope: ProofScope::from_config(
+                    &pp_config,
+                    ProviderModelTier::None,
+                    TierLevel::Tier0ZeroHistory,
+                ),
+            },
+            None,
+        ));
+    }
+    let wildcard_roles: BTreeSet<String> = {
+        let mut seeds = BTreeSet::new();
+        for a in &reg.agents {
+            if is_wildcard_agent_id(&a.id) {
+                seeds.extend(a.direct_roles_for_workspace(Some(ws)));
+            }
+        }
+        reg.expand_effective_roles(seeds.iter().map(String::as_str))
+            .0
+    };
+    let role_list: Vec<String> = wildcard_roles.iter().cloned().collect();
+    let role_ety = EntityTypeName::from_str("Box::Role")
+        .map_err(|e| Error::ConfigParse(format!("invalid Box::Role: {e}")))?;
+
+    let mut blocked_role_sets: Vec<BTreeSet<String>> = Vec::new();
+    for _ in 0..64 {
+        let mut asserts = Vec::new();
+        let peer_var = make_fs_move_peer_var(env_bundle, &mut asserts);
+        let theta = build_theta_reg_asserts(env_bundle, reg, ws, peer_var.as_ref(), None);
+        asserts.extend(theta.asserts);
+
+        let p_var = &env_bundle.symenv().request.principal;
+        let r_var = &env_bundle.symenv().request.resource;
+        let res_uid = entity_uid_for("Box::Resource", ws).map_err(Error::ConfigParse)?;
+        asserts.push(term_factory::eq(r_var.clone(), Term::from(res_uid)));
+
+        let mut excluded: BTreeSet<String> = exact_ids.clone();
+        excluded.extend(policy_literals.iter().cloned());
+        for ex in &excluded {
+            let ex_uid = entity_uid_for("Box::Agent", ex).map_err(Error::ConfigParse)?;
+            asserts.push(term_factory::not(term_factory::eq(
+                p_var.clone(),
+                Term::from(ex_uid),
+            )));
+        }
+        if let Some(dbox) = theta.dbox_rec.as_ref()
+            && let Some(dr) = record_field_opt(dbox, "direct_roles")
+        {
+            asserts.push(term_factory::eq(
+                dr,
+                term_factory::set_of(std::iter::empty(), TermType::String),
+            ));
+        }
+        let TermType::Entity { ety: p_ety } = p_var.type_of() else {
+            break;
+        };
+        let Some(anc_uf) = env_bundle.symenv().entities.ancestors_of_type(&p_ety, &role_ety) else {
+            break;
+        };
+        let anc_term = term_factory::app(anc_uf.clone(), p_var.clone());
+        let mut all_r_terms = Vec::new();
+        for rname in &role_list {
+            all_r_terms.push(Term::from(
+                entity_uid_for("Box::Role", rname).map_err(Error::ConfigParse)?,
+            ));
+        }
+        let all_r_set = term_factory::set_of(
+            all_r_terms,
+            TermType::Entity {
+                ety: role_ety.clone(),
+            },
+        );
+        asserts.push(term_factory::set_subset(anc_term.clone(), all_r_set));
+
+        let mut role_anchor_ids = Vec::with_capacity(role_list.len());
+        for (i, rname) in role_list.iter().enumerate() {
+            let r_uid = entity_uid_for("Box::Role", rname).map_err(Error::ConfigParse)?;
+            let aid = format!("dw_anchor_pp_wr_{i}");
+            let av = Term::Var(TermVar {
+                id: aid.clone().into(),
+                ty: TermType::Bool,
+            });
+            asserts.push(term_factory::eq(
+                av,
+                term_factory::set_member(Term::from(r_uid), anc_term.clone()),
+            ));
+            role_anchor_ids.push((rname.clone(), aid));
+        }
+
+        for blocked in &blocked_role_sets {
+            let mut all_present = Term::from(true);
+            for rname in blocked {
+                let r_uid = entity_uid_for("Box::Role", rname).map_err(Error::ConfigParse)?;
+                all_present = term_factory::and(
+                    all_present,
+                    term_factory::set_member(Term::from(r_uid), anc_term.clone()),
+                );
+            }
+            asserts.push(term_factory::not(all_present));
+        }
+
+        let (m_target, _) = match_resource_for_env_term(
+            env_bundle,
+            target_res,
+            peer_var.as_ref(),
+            GlobApproxMode::OverApproxTarget,
+        );
+        asserts.push(m_target);
+
+        let allow_var = Term::Var(TermVar {
+            id: "dw_anchor_pp_woa_allow".into(),
+            ty: TermType::Bool,
+        });
+        asserts.push(term_factory::eq(allow_var.clone(), dec.clone()));
+        asserts.push(allow_var);
+
+        let cap = capture_cedar_block(env_bundle.build_query_asserts(asserts), env_bundle.symenv())
+            .await?;
+        if let Some(reason) = cap.short_circuited_unsupported {
+            return Ok((CheckOutcome::Unknown { reason }, None));
+        }
+        if cap.short_circuited_unsat {
+            return Ok((
+                CheckOutcome::Proved {
+                    scope: ProofScope::from_config(
+                        &pp_config,
+                        ProviderModelTier::None,
+                        TierLevel::Tier1AbstractOver,
+                    ),
+                },
+                None,
+            ));
+        }
+        let mut builtins = BTreeSet::new();
+        let items = rename_cedar_block(&cap.items, "woa_", &mut builtins);
+        let index = index_cedar_items_with_schema(&items, bundle.augmented_schema().as_ref());
+        let base = CompiledBaseScript::compile(&render_top_level_items(&items))?;
+
+        let proc_cfg = Cvc5ProcessConfig::from_analysis_config(&pp_config)?;
+        let mut proxy = JoinedProxySolver::new(proc_cfg);
+        let mut frame = proxy.begin_frame();
+        for (_, aid) in &role_anchor_ids {
+            if let Some((smt, _)) = index.var_smt(aid) {
+                frame.value_queries.push(smt.to_string());
+            }
+        }
+        let res = proxy.execute_compiled_frame(&base, &frame).await?;
+        proxy.clean_up().await;
+        match res {
+            ProxyCheckResult::Unsat { .. } => {
+                return Ok((
+                    CheckOutcome::Proved {
+                        scope: ProofScope::from_config(
+                            &pp_config,
+                            ProviderModelTier::None,
+                            TierLevel::Tier1AbstractOver,
+                        ),
+                    },
+                    None,
+                ));
+            }
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
+                let mut picked_roles = BTreeSet::new();
+                for (rname, aid) in &role_anchor_ids {
+                    if let Some((smt, _)) = index.var_smt(aid)
+                        && extracted_values
+                            .iter()
+                            .any(|(k, v)| k == smt && v.trim() == "true")
+                    {
+                        picked_roles.insert(rname.clone());
+                    }
+                }
+                if let Some(witness_id) = check_role_subset_realizable_by_wildcards(
+                    reg,
+                    ws,
+                    &picked_roles,
+                    exact_ids,
+                    policy_literals,
+                    &pp_config,
+                )
+                .await?
+                {
+                    let scope = ProofScope::from_config(
+                        &pp_config,
+                        ProviderModelTier::None,
+                        TierLevel::Tier1AbstractOver,
+                    );
+                    return Ok((
+                        CheckOutcome::SymbolicSat {
+                            scope,
+                            required_len: 0,
+                            reason: format!(
+                                "wildcard intersection witness `{witness_id}` with roles {picked_roles:?} can access `{}`",
+                                target_res.id
+                            ),
+                            witness: None,
+                        },
+                        Some(witness_id),
+                    ));
+                }
+                blocked_role_sets.push(picked_roles);
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                return Ok((CheckOutcome::Unknown { reason }, None));
+            }
+        }
+    }
+    Ok((
+        CheckOutcome::Unknown {
+            reason: "wildcard over-approximation refinement exceeded 64 iterations".to_string(),
+        },
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_p4_action_pair(
+    bundle: &CompiledDogwoodBundle,
+    env_mut: &CompiledEnvBundle,
+    env_touch: &CompiledEnvBundle,
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    mut_principals: &[PrincipalSpec],
+    touch_principals: &[PrincipalSpec],
+    direction_label: &str,
+    config: &AnalysisConfig,
+) -> Result<(Option<(String, CheckOutcome)>, Option<ProofScope>)> {
+    if mut_principals.is_empty() || touch_principals.is_empty() {
+        return Ok((None, None));
+    }
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let mut_dec = env_mut.decision_term(DecisionMode::HostStrict);
+    let touch_dec = env_touch.decision_term(DecisionMode::HostStrict);
+    if *mut_dec == Term::from(false) || *touch_dec == Term::from(false) {
+        let s = ProofScope::from_config(
+            &pp_config,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        );
+        return Ok((None, Some(s)));
+    }
+
+    let ws_resources: Vec<&RegistryResourceEntry> =
+        reg.resources.iter().filter(|r| r.enabled).collect();
+
+    let build_side_asserts = |env_b: &CompiledEnvBundle,
+                              principals: &[PrincipalSpec],
+                              side_pfx: &str|
+     -> std::result::Result<(Vec<Term>, ThetaRegOutput, bool), String> {
+        let mut asserts = Vec::new();
+        let allow_id = format!("dw_anchor_pp_{side_pfx}_allow");
+        let path_id = format!("dw_anchor_pp_{side_pfx}_path");
+        let allow_var = Term::Var(TermVar {
+            id: allow_id.into(),
+            ty: TermType::Bool,
+        });
+        let path_var = Term::Var(TermVar {
+            id: path_id.into(),
+            ty: TermType::String,
+        });
+        let dec = env_b.decision_term(DecisionMode::HostStrict);
+        asserts.push(term_factory::eq(allow_var.clone(), dec.clone()));
+        asserts.push(allow_var);
+
+        let inp = get_input_rec(env_b.symenv())
+            .ok_or_else(|| format!("missing context.input on `{}`", env_b.env_summary()))?;
+        let inp_path = record_field_opt(&inp, "path")
+            .ok_or_else(|| format!("missing context.input.path on `{}`", env_b.env_summary()))?;
+        let peer_var = make_fs_move_peer_var(env_b, &mut asserts);
+        if let Some(ref peer) = peer_var {
+            asserts.push(term_factory::or(
+                term_factory::eq(path_var.clone(), inp_path.clone()),
+                term_factory::eq(path_var.clone(), peer.clone()),
+            ));
+        } else {
+            asserts.push(term_factory::eq(path_var.clone(), inp_path.clone()));
+        }
+        asserts.push(starts_with_slash_or_tilde_term(&path_var));
+
+        let anchor_pfx = format!("dw_anchor_pp_{side_pfx}");
+        let theta =
+            build_theta_reg_asserts(env_b, reg, ws, peer_var.as_ref(), Some(&anchor_pfx));
+        let has_peer = peer_var.is_some();
+        if theta.has_composite {
+            let inp_anchor = Term::Var(TermVar {
+                id: format!("dw_anchor_pp_{side_pfx}_input_path").into(),
+                ty: TermType::String,
+            });
+            asserts.push(term_factory::eq(inp_anchor, inp_path));
+            if let Some(peer) = peer_var {
+                let peer_anchor = Term::Var(TermVar {
+                    id: format!("dw_anchor_pp_{side_pfx}_peer_path").into(),
+                    ty: TermType::String,
+                });
+                asserts.push(term_factory::eq(peer_anchor, peer));
+            }
+        }
+        asserts.extend(theta.asserts.iter().cloned());
+
+        let mut p_disj = Term::from(false);
+        for spec in principals {
+            p_disj = term_factory::or(
+                p_disj,
+                bind_principal_term(env_b.symenv(), spec, ws, theta.dbox_rec.as_ref())?,
+            );
+        }
+        asserts.push(p_disj);
+        Ok((asserts, theta, has_peer))
+    };
+
+    let (mut_asserts, mut_theta, mut_has_peer) =
+        build_side_asserts(env_mut, mut_principals, "mut").map_err(Error::ConfigParse)?;
+    let (touch_asserts, touch_theta, touch_has_peer) =
+        build_side_asserts(env_touch, touch_principals, "touch").map_err(Error::ConfigParse)?;
+
+    let mut_cap =
+        capture_cedar_block(env_mut.build_query_asserts(mut_asserts), env_mut.symenv()).await?;
+    let touch_cap = capture_cedar_block(
+        env_touch.build_query_asserts(touch_asserts),
+        env_touch.symenv(),
+    )
+    .await?;
+
+    if let Some(reason) = mut_cap
+        .short_circuited_unsupported
+        .or(touch_cap.short_circuited_unsupported)
+    {
+        return Ok((Some((String::new(), CheckOutcome::Unknown { reason })), None));
+    }
+    if mut_cap.short_circuited_unsat || touch_cap.short_circuited_unsat {
+        let s = ProofScope::from_config(
+            &pp_config,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        );
+        return Ok((None, Some(s)));
+    }
+
+    let mut builtins = BTreeSet::new();
+    let mut_items = rename_cedar_block(&mut_cap.items, "priv_", &mut builtins);
+    let touch_items = rename_cedar_block(&touch_cap.items, "pub_", &mut builtins);
+    let schema = bundle.augmented_schema().as_ref();
+    let mut_index = index_cedar_items_with_schema(&mut_items, schema);
+    let touch_index = index_cedar_items_with_schema(&touch_items, schema);
+
+    let combined_prefix = format!(
+        "{}{}",
+        render_top_level_items(&mut_items),
+        render_top_level_items(&touch_items),
+    );
+    let compiled_base = CompiledBaseScript::compile(&combined_prefix)?;
+
+    let mut_allow_smt = mut_index
+        .var_smt("dw_anchor_pp_mut_allow")
+        .map(|(s, _)| s.to_string())
+        .ok_or_else(|| Error::Serialization("missing mut allow anchor".into()))?;
+    let mut_path_smt = mut_index
+        .var_smt("dw_anchor_pp_mut_path")
+        .map(|(s, _)| s.to_string())
+        .ok_or_else(|| Error::Serialization("missing mut path anchor".into()))?;
+    let touch_allow_smt = touch_index
+        .var_smt("dw_anchor_pp_touch_allow")
+        .map(|(s, _)| s.to_string())
+        .ok_or_else(|| Error::Serialization("missing touch allow anchor".into()))?;
+    let touch_path_smt = touch_index
+        .var_smt("dw_anchor_pp_touch_path")
+        .map(|(s, _)| s.to_string())
+        .ok_or_else(|| Error::Serialization("missing touch path anchor".into()))?;
+
+    let proc_cfg = Cvc5ProcessConfig::from_analysis_config(&pp_config)?;
+    let mut proxy = JoinedProxySolver::new(proc_cfg);
+
+    let tier = if bundle.executable_leaves().is_empty() {
+        TierLevel::Tier0ZeroHistory
+    } else {
+        TierLevel::Tier1AbstractOver
+    };
+    let scope = ProofScope::from_config(&pp_config, ProviderModelTier::None, tier);
+
+    let mut blocked_paths: Vec<String> = Vec::new();
+    let max_refine = if bundle.executable_leaves().is_empty() {
+        1
+    } else {
+        8
+    };
+
+    let mut final_result: (Option<(String, CheckOutcome)>, Option<ProofScope>) =
+        (None, Some(scope.clone()));
+
+    for attempt in 0..max_refine {
+        let mut frame = proxy.begin_frame();
+        frame
+            .extension_script
+            .push(format!("(assert {mut_allow_smt})"));
+        frame
+            .extension_script
+            .push(format!("(assert {touch_allow_smt})"));
+        frame
+            .extension_script
+            .push(format!("(assert (= {mut_path_smt} {touch_path_smt}))"));
+        frame.extension_script.push(format!(
+            "(assert (or (str.prefixof \"/\" {mut_path_smt}) (str.prefixof \"~/\" {mut_path_smt})))"
+        ));
+        for bp in &blocked_paths {
+            if bp.chars().all(|c| (c as u32) <= 0x2_FFFF) {
+                frame.extension_script.push(format!(
+                    "(assert (not (= {mut_path_smt} \"{}\")))",
+                    encode_smt_string(bp)
+                ));
+            }
+        }
+
+        if mut_theta.has_composite {
+            let mut path_smts = Vec::new();
+            let inp_smt = mut_index
+                .var_smt("dw_anchor_pp_mut_input_path")
+                .map(|(s, _)| s);
+            let peer_smt = mut_has_peer
+                .then(|| {
+                    mut_index
+                        .var_smt("dw_anchor_pp_mut_peer_path")
+                        .map(|(s, _)| s)
+                })
+                .flatten();
+            if let Some(s) = inp_smt {
+                path_smts.push(s);
+            }
+            if let Some(s) = peer_smt {
+                path_smts.push(s);
+            }
+            if let Err(err) = emit_composite_tag_exact_assertions(
+                &mut frame,
+                &mut_theta.composite_tag_anchors,
+                &mut_index,
+                &ws_resources,
+                &path_smts,
+            ) {
+                final_result = (Some((String::new(), CheckOutcome::Unknown { reason: err })), None);
+                break;
+            }
+        }
+        if touch_theta.has_composite {
+            let mut path_smts = Vec::new();
+            let inp_smt = touch_index
+                .var_smt("dw_anchor_pp_touch_input_path")
+                .map(|(s, _)| s);
+            let peer_smt = touch_has_peer
+                .then(|| {
+                    touch_index
+                        .var_smt("dw_anchor_pp_touch_peer_path")
+                        .map(|(s, _)| s)
+                })
+                .flatten();
+            if let Some(s) = inp_smt {
+                path_smts.push(s);
+            }
+            if let Some(s) = peer_smt {
+                path_smts.push(s);
+            }
+            if let Err(err) = emit_composite_tag_exact_assertions(
+                &mut frame,
+                &touch_theta.composite_tag_anchors,
+                &touch_index,
+                &ws_resources,
+                &path_smts,
+            ) {
+                final_result = (Some((String::new(), CheckOutcome::Unknown { reason: err })), None);
+                break;
+            }
+        }
+
+        frame.value_queries.push(mut_path_smt.clone());
+
+        match proxy.execute_compiled_frame(&compiled_base, &frame).await? {
+            ProxyCheckResult::Unsat { .. } => {
+                final_result = (None, Some(scope.clone()));
+                break;
+            }
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
+                let p_shared = extracted_values
+                    .iter()
+                    .find(|(k, _)| k == &mut_path_smt)
+                    .map(|(_, v)| decode_extracted_smt_string(v))
+                    .unwrap_or_default();
+
+                if bundle.executable_leaves().is_empty() {
+                    let msg = format!(
+                        "Overlapping mutable filesystem bridge in workspace `{ws}` ({direction_label}, `{}` <-> `{}`): shared path `{p_shared}`",
+                        env_mut.env_summary().action,
+                        env_touch.env_summary().action,
+                    );
+                    final_result = (
+                        Some((
+                            p_shared,
+                            CheckOutcome::SymbolicSat {
+                                scope: scope.clone(),
+                                required_len: 0,
+                                reason: msg,
+                                witness: None,
+                            },
+                        )),
+                        Some(scope.clone()),
+                    );
+                    break;
+                }
+
+                // Re-check both sides independently with ExactOrBounded at p_shared.
+                // For `fs:move`, split cleanly into (input.path == p_shared with concrete proxy-solved peer)
+                // and (peer == p_shared substituted directly) so no free synthetic variable reaches replay.
+                let check_side = async |env_b: &CompiledEnvBundle,
+                                        principals: &[PrincipalSpec]|
+                 -> Result<CheckOutcome> {
+                    let is_move = classify_env_action(env_b).0 == EnvActionKind::FsMove;
+                    let build_base = |peer_override: Option<&Term>, peer_as_var: bool| {
+                        let mut s_asserts = Vec::new();
+                        let peer_opt = if is_move {
+                            if peer_as_var {
+                                make_fs_move_peer_var(env_b, &mut s_asserts)
+                            } else {
+                                peer_override.cloned()
+                            }
+                        } else {
+                            None
+                        };
+                        let th = build_theta_reg_asserts(env_b, reg, ws, peer_opt.as_ref(), None);
+                        s_asserts.extend(th.asserts);
+                        let mut p_disj = Term::from(false);
+                        for spec in principals {
+                            p_disj = term_factory::or(
+                                p_disj,
+                                bind_principal_term(
+                                    env_b.symenv(),
+                                    spec,
+                                    ws,
+                                    th.dbox_rec.as_ref(),
+                                )
+                                .map_err(Error::ConfigParse)?,
+                            );
+                        }
+                        s_asserts.push(p_disj);
+                        let inp = get_input_rec(env_b.symenv()).ok_or_else(|| {
+                            Error::ConfigParse("missing context.input".to_string())
+                        })?;
+                        let inp_path = record_field_opt(&inp, "path").ok_or_else(|| {
+                            Error::ConfigParse("missing context.input.path".to_string())
+                        })?;
+                        Ok::<(Vec<Term>, Term), Error>((s_asserts, inp_path))
+                    };
+
+                    let target_lit = Term::from(Attr::new(&p_shared));
+                    if is_move {
+                        // Branch A: input.path == p_shared, solve free peer via proxy before ExactOrBounded.
+                        let (mut a_asserts, inp_path_a) = build_base(None, true)?;
+                        a_asserts.push(term_factory::eq(inp_path_a, target_lit.clone()));
+                        let branch_a = solve_private_plane_query_via_proxy(
+                            bundle, env_b, a_asserts, &pp_config, true,
+                        )
+                        .await?;
+                        if !matches!(branch_a, CheckOutcome::Proved { .. }) {
+                            return Ok(branch_a);
+                        }
+                        // Branch B: peer == p_shared concretely substituted (zero free synthetic vars).
+                        let (b_asserts, _inp_path_b) = build_base(Some(&target_lit), false)?;
+                        let mut conj = env_b.decision_term(DecisionMode::HostStrict).clone();
+                        for a in b_asserts {
+                            conj = term_factory::and(conj, a);
+                        }
+                        let q_exact = CustomEnvQuery {
+                            target_terms: vec![conj],
+                            mode: EnvQueryMode::ExactOrBounded,
+                            expected_decision: Some(DecisionKind::Allow),
+                            expect_error: false,
+                            expected_leaves: BTreeMap::new(),
+                        };
+                        return solve_env_custom_query(bundle, env_b, &q_exact, &pp_config).await;
+                    }
+
+                    let (mut s_asserts, inp_path) = build_base(None, false)?;
+                    s_asserts.push(term_factory::eq(inp_path, target_lit));
+                    let mut conj = env_b.decision_term(DecisionMode::HostStrict).clone();
+                    for a in s_asserts {
+                        conj = term_factory::and(conj, a);
+                    }
+                    let q_exact = CustomEnvQuery {
+                        target_terms: vec![conj],
+                        mode: EnvQueryMode::ExactOrBounded,
+                        expected_decision: Some(DecisionKind::Allow),
+                        expect_error: false,
+                        expected_leaves: BTreeMap::new(),
+                    };
+                    solve_env_custom_query(bundle, env_b, &q_exact, &pp_config).await
+                };
+
+                let left_out = check_side(env_mut, mut_principals).await?;
+                let right_out = check_side(env_touch, touch_principals).await?;
+                match (&left_out, &right_out) {
+                    (CheckOutcome::Proved { .. }, _) | (_, CheckOutcome::Proved { .. }) => {
+                        blocked_paths.push(p_shared);
+                        if attempt + 1 == max_refine {
+                            final_result = (
+                                Some((
+                                    String::new(),
+                                    CheckOutcome::Unknown {
+                                        reason: format!(
+                                            "temporal refinement of P4 in workspace `{ws}` exceeded {max_refine} spurious candidate paths"
+                                        ),
+                                    },
+                                )),
+                                Some(scope.clone()),
+                            );
+                        }
+                    }
+                    (CheckOutcome::Unknown { reason }, _)
+                    | (_, CheckOutcome::Unknown { reason }) => {
+                        final_result = (
+                            Some((
+                                p_shared,
+                                CheckOutcome::Unknown {
+                                    reason: reason.clone(),
+                                },
+                            )),
+                            Some(scope.clone()),
+                        );
+                        break;
+                    }
+                    _ => {
+                        let exact_scope = match &left_out {
+                            CheckOutcome::SymbolicSat { scope, .. } => scope.clone(),
+                            CheckOutcome::Counterexample { .. } => ProofScope::from_config(
+                                &pp_config,
+                                ProviderModelTier::None,
+                                TierLevel::Tier2ExactDecidable,
+                            ),
+                            _ => scope.clone(),
+                        };
+                        let msg = format!(
+                            "Overlapping mutable filesystem bridge in workspace `{ws}` ({direction_label}, `{}` <-> `{}`): shared path `{p_shared}`",
+                            env_mut.env_summary().action,
+                            env_touch.env_summary().action,
+                        );
+                        final_result = (
+                            Some((
+                                p_shared,
+                                CheckOutcome::SymbolicSat {
+                                    scope: exact_scope.clone(),
+                                    required_len: 0,
+                                    reason: msg,
+                                    witness: None,
+                                },
+                            )),
+                            Some(exact_scope),
+                        );
+                        break;
+                    }
+                }
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                final_result = (
+                    Some((String::new(), CheckOutcome::Unknown { reason })),
+                    None,
+                );
+                break;
+            }
+        }
+    }
+
+    proxy.clean_up().await;
+    Ok(final_result)
+}
+
+/// Over-approximate `P4` check for `>6` wildcard agents (or regex-synthesis overflow),
+/// paired with `cvc5` regex realizability verification and blocking clauses.
+#[allow(clippy::too_many_arguments)]
+async fn check_p4_overapprox_wildcards_for_pair(
+    bundle: &CompiledDogwoodBundle,
+    env_mut: &CompiledEnvBundle,
+    env_touch: &CompiledEnvBundle,
+    reg: &RegistryConsistencyConfig,
+    ws: &str,
+    priv_principals: &[PrincipalSpec],
+    wildcard_is_mut: bool,
+    exact_ids: &BTreeSet<String>,
+    policy_literals: &BTreeSet<String>,
+    config: &AnalysisConfig,
+) -> Result<(Option<(String, String, CheckOutcome)>, Option<ProofScope>)> {
+    if priv_principals.is_empty() {
+        return Ok((None, None));
+    }
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+    let mut_dec = env_mut.decision_term(DecisionMode::HostStrict);
+    let touch_dec = env_touch.decision_term(DecisionMode::HostStrict);
+    if *mut_dec == Term::from(false) || *touch_dec == Term::from(false) {
+        let s = ProofScope::from_config(
+            &pp_config,
+            ProviderModelTier::None,
+            TierLevel::Tier0ZeroHistory,
+        );
+        return Ok((None, Some(s)));
+    }
+
+    let role_list: Vec<String> = {
+        let mut seeds = BTreeSet::new();
+        for a in &reg.agents {
+            if is_wildcard_agent_id(&a.id) {
+                seeds.extend(a.direct_roles_for_workspace(Some(ws)));
+            }
+        }
+        reg.expand_effective_roles(seeds.iter().map(String::as_str))
+            .0
+            .into_iter()
+            .collect()
+    };
+    let role_ety = EntityTypeName::from_str("Box::Role")
+        .map_err(|e| Error::ConfigParse(format!("invalid Box::Role: {e}")))?;
+    let enabled_resources: Vec<&RegistryResourceEntry> =
+        reg.resources.iter().filter(|r| r.enabled).collect();
+    let dir_label = if wildcard_is_mut {
+        "wildcard-mut/private-touch"
+    } else {
+        "private-mut/wildcard-touch"
+    };
+
+    let mut excluded: BTreeSet<String> = exact_ids.clone();
+    excluded.extend(policy_literals.iter().cloned());
+
+    let mut blocked_role_sets: Vec<BTreeSet<String>> = Vec::new();
+    let scope = ProofScope::from_config(
+        &pp_config,
+        ProviderModelTier::None,
+        TierLevel::Tier1AbstractOver,
+    );
+
+    struct P4WildcardSideOutput {
+        asserts: Vec<Term>,
+        theta: ThetaRegOutput,
+        has_peer: bool,
+        role_anchors: Vec<(String, String)>,
+    }
+
+    for _ in 0..64 {
+        let build_side = |env_b: &CompiledEnvBundle,
+                          side_pfx: &str,
+                          is_wildcard: bool|
+         -> std::result::Result<P4WildcardSideOutput, String> {
+            let mut asserts = Vec::new();
+            let allow_var = Term::Var(TermVar {
+                id: format!("dw_anchor_pp_{side_pfx}_allow").into(),
+                ty: TermType::Bool,
+            });
+            let path_var = Term::Var(TermVar {
+                id: format!("dw_anchor_pp_{side_pfx}_path").into(),
+                ty: TermType::String,
+            });
+            let dec = env_b.decision_term(DecisionMode::HostStrict);
+            asserts.push(term_factory::eq(allow_var.clone(), dec.clone()));
+            asserts.push(allow_var);
+
+            let inp = get_input_rec(env_b.symenv())
+                .ok_or_else(|| format!("missing context.input on `{}`", env_b.env_summary()))?;
+            let inp_path = record_field_opt(&inp, "path")
+                .ok_or_else(|| format!("missing context.input.path on `{}`", env_b.env_summary()))?;
+            let peer_var = make_fs_move_peer_var(env_b, &mut asserts);
+            if let Some(ref peer) = peer_var {
+                asserts.push(term_factory::or(
+                    term_factory::eq(path_var.clone(), inp_path.clone()),
+                    term_factory::eq(path_var.clone(), peer.clone()),
+                ));
+            } else {
+                asserts.push(term_factory::eq(path_var.clone(), inp_path.clone()));
+            }
+            asserts.push(starts_with_slash_or_tilde_term(&path_var));
+
+            let anchor_pfx = format!("dw_anchor_pp_{side_pfx}");
+            let theta =
+                build_theta_reg_asserts(env_b, reg, ws, peer_var.as_ref(), Some(&anchor_pfx));
+            let has_peer = peer_var.is_some();
+            if theta.has_composite {
+                let inp_anchor = Term::Var(TermVar {
+                    id: format!("dw_anchor_pp_{side_pfx}_input_path").into(),
+                    ty: TermType::String,
+                });
+                asserts.push(term_factory::eq(inp_anchor, inp_path));
+                if let Some(peer) = peer_var {
+                    let peer_anchor = Term::Var(TermVar {
+                        id: format!("dw_anchor_pp_{side_pfx}_peer_path").into(),
+                        ty: TermType::String,
+                    });
+                    asserts.push(term_factory::eq(peer_anchor, peer));
+                }
+            }
+            asserts.extend(theta.asserts.iter().cloned());
+
+            let mut role_anchors = Vec::new();
+            if is_wildcard {
+                let p_var = &env_b.symenv().request.principal;
+                let r_var = &env_b.symenv().request.resource;
+                let res_uid = entity_uid_for("Box::Resource", ws)?;
+                asserts.push(term_factory::eq(r_var.clone(), Term::from(res_uid)));
+                for ex in &excluded {
+                    let ex_uid = entity_uid_for("Box::Agent", ex)?;
+                    asserts.push(term_factory::not(term_factory::eq(
+                        p_var.clone(),
+                        Term::from(ex_uid),
+                    )));
+                }
+                if let Some(dbox) = theta.dbox_rec.as_ref()
+                    && let Some(dr) = record_field_opt(dbox, "direct_roles")
+                {
+                    asserts.push(term_factory::eq(
+                        dr,
+                        term_factory::set_of(std::iter::empty(), TermType::String),
+                    ));
+                }
+                if let TermType::Entity { ety: p_ety } = p_var.type_of()
+                    && let Some(anc_uf) = env_b.symenv().entities.ancestors_of_type(&p_ety, &role_ety)
+                {
+                    let anc_term = term_factory::app(anc_uf.clone(), p_var.clone());
+                    let mut all_r_terms = Vec::with_capacity(role_list.len());
+                    for rname in &role_list {
+                        all_r_terms.push(Term::from(entity_uid_for("Box::Role", rname)?));
+                    }
+                    let all_r_set = term_factory::set_of(
+                        all_r_terms,
+                        TermType::Entity {
+                            ety: role_ety.clone(),
+                        },
+                    );
+                    asserts.push(term_factory::set_subset(anc_term.clone(), all_r_set));
+                    for (i, rname) in role_list.iter().enumerate() {
+                        let r_uid = entity_uid_for("Box::Role", rname)?;
+                        let aid = format!("dw_anchor_pp_{side_pfx}_wr_{i}");
+                        let av = Term::Var(TermVar {
+                            id: aid.clone().into(),
+                            ty: TermType::Bool,
+                        });
+                        asserts.push(term_factory::eq(
+                            av,
+                            term_factory::set_member(Term::from(r_uid), anc_term.clone()),
+                        ));
+                        role_anchors.push((rname.clone(), aid));
+                    }
+                    for blocked in &blocked_role_sets {
+                        let mut all_present = Term::from(true);
+                        for rname in blocked {
+                            let r_uid = entity_uid_for("Box::Role", rname)?;
+                            all_present = term_factory::and(
+                                all_present,
+                                term_factory::set_member(Term::from(r_uid), anc_term.clone()),
+                            );
+                        }
+                        asserts.push(term_factory::not(all_present));
+                    }
+                }
+            } else {
+                let mut p_disj = Term::from(false);
+                for spec in priv_principals {
+                    p_disj = term_factory::or(
+                        p_disj,
+                        bind_principal_term(env_b.symenv(), spec, ws, theta.dbox_rec.as_ref())?,
+                    );
+                }
+                asserts.push(p_disj);
+            }
+            Ok(P4WildcardSideOutput {
+                asserts,
+                theta,
+                has_peer,
+                role_anchors,
+            })
+        };
+
+        let P4WildcardSideOutput {
+            asserts: mut_asserts,
+            theta: mut_theta,
+            has_peer: mut_has_peer,
+            role_anchors: mut_role_anchors,
+        } = build_side(env_mut, "mut", wildcard_is_mut).map_err(Error::ConfigParse)?;
+        let P4WildcardSideOutput {
+            asserts: touch_asserts,
+            theta: touch_theta,
+            has_peer: touch_has_peer,
+            role_anchors: touch_role_anchors,
+        } = build_side(env_touch, "touch", !wildcard_is_mut).map_err(Error::ConfigParse)?;
+
+        let mut_cap =
+            capture_cedar_block(env_mut.build_query_asserts(mut_asserts), env_mut.symenv()).await?;
+        let touch_cap = capture_cedar_block(
+            env_touch.build_query_asserts(touch_asserts),
+            env_touch.symenv(),
+        )
+        .await?;
+        if let Some(reason) = mut_cap
+            .short_circuited_unsupported
+            .or(touch_cap.short_circuited_unsupported)
+        {
+            return Ok((
+                Some((String::new(), String::new(), CheckOutcome::Unknown { reason })),
+                None,
+            ));
+        }
+        if mut_cap.short_circuited_unsat || touch_cap.short_circuited_unsat {
+            return Ok((None, Some(scope)));
+        }
+
+        let mut builtins = BTreeSet::new();
+        let mut_items = rename_cedar_block(&mut_cap.items, "priv_", &mut builtins);
+        let touch_items = rename_cedar_block(&touch_cap.items, "pub_", &mut builtins);
+        let schema = bundle.augmented_schema().as_ref();
+        let mut_index = index_cedar_items_with_schema(&mut_items, schema);
+        let touch_index = index_cedar_items_with_schema(&touch_items, schema);
+        let compiled_base = CompiledBaseScript::compile(&format!(
+            "{}{}",
+            render_top_level_items(&mut_items),
+            render_top_level_items(&touch_items),
+        ))?;
+
+        let mut_allow_smt = mut_index
+            .var_smt("dw_anchor_pp_mut_allow")
+            .map(|(s, _)| s.to_string())
+            .ok_or_else(|| Error::Serialization("missing mut allow anchor".into()))?;
+        let mut_path_smt = mut_index
+            .var_smt("dw_anchor_pp_mut_path")
+            .map(|(s, _)| s.to_string())
+            .ok_or_else(|| Error::Serialization("missing mut path anchor".into()))?;
+        let touch_allow_smt = touch_index
+            .var_smt("dw_anchor_pp_touch_allow")
+            .map(|(s, _)| s.to_string())
+            .ok_or_else(|| Error::Serialization("missing touch allow anchor".into()))?;
+        let touch_path_smt = touch_index
+            .var_smt("dw_anchor_pp_touch_path")
+            .map(|(s, _)| s.to_string())
+            .ok_or_else(|| Error::Serialization("missing touch path anchor".into()))?;
+
+        let proc_cfg = Cvc5ProcessConfig::from_analysis_config(&pp_config)?;
+        let mut proxy = JoinedProxySolver::new(proc_cfg);
+        let mut frame = proxy.begin_frame();
+        frame
+            .extension_script
+            .push(format!("(assert {mut_allow_smt})"));
+        frame
+            .extension_script
+            .push(format!("(assert {touch_allow_smt})"));
+        frame
+            .extension_script
+            .push(format!("(assert (= {mut_path_smt} {touch_path_smt}))"));
+        frame.extension_script.push(format!(
+            "(assert (or (str.prefixof \"/\" {mut_path_smt}) (str.prefixof \"~/\" {mut_path_smt})))"
+        ));
+
+        if mut_theta.has_composite {
+            let mut path_smts = Vec::new();
+            if let Some((s, _)) = mut_index.var_smt("dw_anchor_pp_mut_input_path") {
+                path_smts.push(s);
+            }
+            if mut_has_peer
+                && let Some((s, _)) = mut_index.var_smt("dw_anchor_pp_mut_peer_path")
+            {
+                path_smts.push(s);
+            }
+            if let Err(err) = emit_composite_tag_exact_assertions(
+                &mut frame,
+                &mut_theta.composite_tag_anchors,
+                &mut_index,
+                &enabled_resources,
+                &path_smts,
+            ) {
+                proxy.clean_up().await;
+                return Ok((
+                    Some((
+                        String::new(),
+                        String::new(),
+                        CheckOutcome::Unknown { reason: err },
+                    )),
+                    None,
+                ));
+            }
+        }
+        if touch_theta.has_composite {
+            let mut path_smts = Vec::new();
+            if let Some((s, _)) = touch_index.var_smt("dw_anchor_pp_touch_input_path") {
+                path_smts.push(s);
+            }
+            if touch_has_peer
+                && let Some((s, _)) = touch_index.var_smt("dw_anchor_pp_touch_peer_path")
+            {
+                path_smts.push(s);
+            }
+            if let Err(err) = emit_composite_tag_exact_assertions(
+                &mut frame,
+                &touch_theta.composite_tag_anchors,
+                &touch_index,
+                &enabled_resources,
+                &path_smts,
+            ) {
+                proxy.clean_up().await;
+                return Ok((
+                    Some((
+                        String::new(),
+                        String::new(),
+                        CheckOutcome::Unknown { reason: err },
+                    )),
+                    None,
+                ));
+            }
+        }
+
+        frame.value_queries.push(mut_path_smt.clone());
+        let (wc_index, wc_anchors) = if wildcard_is_mut {
+            (&mut_index, &mut_role_anchors)
+        } else {
+            (&touch_index, &touch_role_anchors)
+        };
+        for (_, aid) in wc_anchors {
+            if let Some((smt, _)) = wc_index.var_smt(aid) {
+                frame.value_queries.push(smt.to_string());
+            }
+        }
+        let res = proxy.execute_compiled_frame(&compiled_base, &frame).await?;
+        proxy.clean_up().await;
+        match res {
+            ProxyCheckResult::Unsat { .. } => return Ok((None, Some(scope))),
+            ProxyCheckResult::Sat {
+                extracted_values, ..
+            } => {
+                let p_shared = extracted_values
+                    .iter()
+                    .find(|(k, _)| k == &mut_path_smt)
+                    .map(|(_, v)| decode_extracted_smt_string(v))
+                    .unwrap_or_default();
+                let mut picked_roles = BTreeSet::new();
+                for (rname, aid) in wc_anchors {
+                    if let Some((smt, _)) = wc_index.var_smt(aid)
+                        && extracted_values
+                            .iter()
+                            .any(|(k, v)| k == smt && v.trim() == "true")
+                    {
+                        picked_roles.insert(rname.clone());
+                    }
+                }
+                if let Some(witness_id) = check_role_subset_realizable_by_wildcards(
+                    reg,
+                    ws,
+                    &picked_roles,
+                    exact_ids,
+                    policy_literals,
+                    &pp_config,
+                )
+                .await?
+                {
+                    let msg = format!(
+                        "Overlapping mutable filesystem bridge in workspace `{ws}` ({dir_label}, wildcard witness `{witness_id}`, `{}` <-> `{}`): shared path `{p_shared}`",
+                        env_mut.env_summary().action,
+                        env_touch.env_summary().action,
+                    );
+                    return Ok((
+                        Some((
+                            witness_id,
+                            p_shared,
+                            CheckOutcome::SymbolicSat {
+                                scope: scope.clone(),
+                                required_len: 0,
+                                reason: msg,
+                                witness: None,
+                            },
+                        )),
+                        Some(scope),
+                    ));
+                }
+                blocked_role_sets.push(picked_roles);
+            }
+            ProxyCheckResult::Unknown { reason } => {
+                return Ok((
+                    Some((String::new(), String::new(), CheckOutcome::Unknown { reason })),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok((
+        Some((
+            String::new(),
+            String::new(),
+            CheckOutcome::Unknown {
+                reason: "P4 wildcard over-approximation refinement exceeded 64 iterations"
+                    .to_string(),
+            },
+        )),
+        Some(scope),
+    ))
+}
+
+/// Evaluates exclusive private plane structural checks (`S1`–`S2`) and formal `cvc5` proofs
+/// (`P1`–`P4`) in a single pass.
+///
+/// When `reg.has_private_plane_declarations()` is `false`, returns an empty evaluation with zero
+/// solver invocations.
+pub async fn evaluate_private_plane_consistency(
+    bundle: &CompiledDogwoodBundle,
+    reg: &RegistryConsistencyConfig,
+    config: &AnalysisConfig,
+) -> Result<PrivatePlaneCheckEvaluation> {
+    evaluate_private_plane_consistency_with_exemptions(bundle, reg, &[], config).await
+}
+
+/// Evaluates exclusive private plane structural checks (`S1`–`S2`) and formal `cvc5` proofs
+/// (`P1`–`P4`) in a single pass while honoring explicit `static_exemptions` (e.g. physical mount
+/// isolation exemptions for `shell:spawn`).
+pub async fn evaluate_private_plane_consistency_with_exemptions(
+    bundle: &CompiledDogwoodBundle,
+    reg: &RegistryConsistencyConfig,
+    static_exemptions: &[StaticExemptionDecl],
+    config: &AnalysisConfig,
+) -> Result<PrivatePlaneCheckEvaluation> {
+    let mut eval = PrivatePlaneCheckEvaluation::default();
+    if !reg.has_private_plane_declarations() {
+        return Ok(eval);
+    }
+
+    // Deterministic structural checks S1 & S2.
+    run_private_plane_s1_s2(bundle, reg, config, &mut eval);
+
+    let (all_ws, governed_ws) = collect_relevant_workspaces(bundle, reg);
+    let policy_agent_lits = collect_policy_agent_literals(bundle);
+
+    let exact_ids: BTreeSet<String> = reg
+        .agents
+        .iter()
+        .filter(|a| !a.id.is_empty() && !is_wildcard_agent_id(&a.id))
+        .map(|a| a.id.clone())
+        .chain(
+            reg.declared_agents
+                .iter()
+                .filter(|id| !id.is_empty() && !is_wildcard_agent_id(id))
+                .cloned(),
+        )
+        .collect();
+
+    let declared_channels: BTreeSet<String> = reg
+        .resources
+        .iter()
+        .filter(|r| r.enabled && !r.exclusive_private)
+        .flat_map(|r| r.matchers.iter())
+        .filter_map(|m| m.trim().strip_prefix("channel:").map(str::to_string))
+        .filter(|ch| !ch.is_empty())
+        .collect();
+
+    let all_excl_or_priv_ep: Vec<&RegistryResourceEntry> = reg
+        .resources
+        .iter()
+        .filter(|r| r.enabled && (r.exclusive_private || r.private_endpoint))
+        .collect();
+    let all_shared: Vec<&RegistryResourceEntry> = reg
+        .resources
+        .iter()
+        .filter(|r| r.enabled && r.shared)
+        .collect();
+
+    let mut pp_config = config.clone();
+    pp_config.decision_mode = DecisionMode::HostStrict;
+
+    let build_exact_spec = |agent: &RegistryAgentEntry, ws: &str| -> PrincipalSpec {
+        let direct_roles = agent.direct_roles_for_workspace(Some(ws));
+        let (effective_roles, _) =
+            reg.expand_effective_roles(direct_roles.iter().map(String::as_str));
+        PrincipalSpec {
+            label: agent.id.clone(),
+            agent_id: agent.id.clone(),
+            direct_roles,
+            effective_roles,
+        }
+    };
+
+    let build_priv_principals = |ws: &str| -> Vec<PrincipalSpec> {
+        reg.agents
+            .iter()
+            .filter(|a| {
+                !a.id.is_empty()
+                    && !is_wildcard_agent_id(&a.id)
+                    && matches!(
+                        resolve_declared_agent_plane(a),
+                        Ok(Some(RegistryAgentPlane::Private))
+                    )
+                    && agent_in_workspace(a, ws)
+            })
+            .map(|a| build_exact_spec(a, ws))
+            .collect()
+    };
+
+    let mut pub_principals_cache: BTreeMap<String, (Vec<PrincipalSpec>, bool)> = BTreeMap::new();
+    for ws in &all_ws {
+        let mut list = Vec::new();
+        for agent in &reg.agents {
+            if agent.id.is_empty() || is_wildcard_agent_id(&agent.id) {
+                continue;
+            }
+            if matches!(
+                resolve_declared_agent_plane(agent),
+                Ok(Some(RegistryAgentPlane::Private))
+            ) {
+                continue;
+            }
+            if agent_in_workspace(agent, ws) {
+                list.push(build_exact_spec(agent, ws));
+            }
+        }
+        // Policy literal agents matching wildcard patterns (not exact IDs).
+        for lit in &policy_agent_lits {
+            if exact_ids.contains(lit) {
+                continue;
+            }
+            if let Some(resolved) = reg.resolve_agent(lit, Some(ws))
+                && matches!(resolved.match_kind, AgentMatchKind::WildcardFallback { .. })
+            {
+                list.push(PrincipalSpec {
+                    label: lit.clone(),
+                    agent_id: lit.clone(),
+                    direct_roles: BTreeSet::new(),
+                    effective_roles: resolved.effective_roles,
+                });
+            }
+        }
+        // Dynamic non-literal wildcard intersections synthesized via cvc5 regexes.
+        let (synth, need_overapprox) = synthesize_wildcard_intersection_principals(
+            reg,
+            ws,
+            &exact_ids,
+            &policy_agent_lits,
+            &pp_config,
+            &mut eval.warnings,
+        )
+        .await?;
+        let mut seen_eff: BTreeSet<(bool, String)> = BTreeSet::new();
+        for existing in &list {
+            seen_eff.insert((false, existing.agent_id.clone()));
+        }
+        for spec in synth {
+            if seen_eff.insert((true, spec.agent_id.clone())) {
+                list.push(spec);
+            }
+        }
+        pub_principals_cache.insert(ws.clone(), (list, need_overapprox));
+    }
+
+    // Per-workspace isolation checks P1, P2, P3, P4.
+    for ws in &governed_ws {
+        let priv_principals = build_priv_principals(ws);
+        let (pub_principals, need_wildcard_overapprox) =
+            pub_principals_cache.get(ws).cloned().unwrap_or_default();
+        let ws_priv_eps: Vec<&RegistryResourceEntry> = reg
+            .resources
+            .iter()
+            .filter(|r| r.enabled && r.private_endpoint && resource_in_workspace(r, ws))
+            .collect();
+        let ws_shared: Vec<&RegistryResourceEntry> = all_shared
+            .iter()
+            .copied()
+            .filter(|r| resource_in_workspace(r, ws))
+            .collect();
+
+        // ----- P1: private agents zero external egress, cross-plane A2A, shell:spawn -----
+        for priv_a in &priv_principals {
+            for env_bundle in bundle.envs() {
+                if !bundle.env_has_decision_sig(env_bundle) {
+                    continue;
+                }
+                let (act_kind, _) = classify_env_action(env_bundle);
+                match act_kind {
+                    EnvActionKind::HttpRequest
+                    | EnvActionKind::NetConnect
+                    | EnvActionKind::WebSocketConnect
+                    | EnvActionKind::McpCall
+                    | EnvActionKind::NamespacedMcp => {
+                        let mut asserts = Vec::new();
+                        let theta = build_theta_reg_asserts(env_bundle, reg, ws, None, None);
+                        asserts.extend(theta.asserts);
+                        let p_bind = bind_principal_term(
+                            env_bundle.symenv(),
+                            priv_a,
+                            ws,
+                            theta.dbox_rec.as_ref(),
+                        )
+                        .map_err(Error::ConfigParse)?;
+                        asserts.push(p_bind);
+                        let allowed_ep = allowed_priv_endpoint_term(env_bundle, &ws_priv_eps);
+                        asserts.push(term_factory::not(allowed_ep));
+
+                        let outcome =
+                            solve_private_plane_query(bundle, env_bundle, asserts, &pp_config)
+                                .await?;
+                        match &outcome {
+                            CheckOutcome::Proved { scope } => {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                            }
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. } => {
+                                if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                    record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                                }
+                                let act_name = env_bundle.env().action().to_string();
+                                let msg = format!(
+                                    "Private agent `{}` in workspace `{ws}` can perform unauthorized external egress on `{act_name}`",
+                                    priv_a.agent_id
+                                );
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Network,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:private_agent_external_egress:{}:{act_name}",
+                                        priv_a.agent_id
+                                    ),
+                                    msg,
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                            CheckOutcome::Unknown { reason } => {
+                                eval.warnings.push(format!(
+                                    "P1 returned unknown for `{}` @ `{}`: {reason}",
+                                    priv_a.agent_id,
+                                    env_bundle.env_summary().action
+                                ));
+                                let act_name = env_bundle.env().action().to_string();
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Network,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:private_agent_external_egress:{}:{act_name}",
+                                        priv_a.agent_id
+                                    ),
+                                    format!("P1 inconclusive: {reason}"),
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    EnvActionKind::AgentMessage | EnvActionKind::AgentHandoff => {
+                        let Some(inp) = get_input_rec(env_bundle.symenv()) else {
+                            continue;
+                        };
+                        let Some(to_group_t) = record_field_opt(&inp, "to_group") else {
+                            continue;
+                        };
+                        let Some(to_agent_t) = record_field_opt(&inp, "to_agent") else {
+                            continue;
+                        };
+                        let mut asserts = Vec::new();
+                        let theta = build_theta_reg_asserts(env_bundle, reg, ws, None, None);
+                        asserts.extend(theta.asserts);
+                        let p_bind = bind_principal_term(
+                            env_bundle.symenv(),
+                            priv_a,
+                            ws,
+                            theta.dbox_rec.as_ref(),
+                        )
+                        .map_err(Error::ConfigParse)?;
+                        asserts.push(p_bind);
+
+                        let mut same_agent_disj = Term::from(false);
+                        for target in &priv_principals {
+                            same_agent_disj = term_factory::or(
+                                same_agent_disj,
+                                term_factory::eq(
+                                    to_agent_t.clone(),
+                                    Term::from(Attr::new(&target.agent_id)),
+                                ),
+                            );
+                        }
+                        let same_plane = term_factory::and(
+                            term_factory::eq(to_group_t, Term::from(Attr::new(ws))),
+                            same_agent_disj,
+                        );
+                        let permitted_target = if act_kind == EnvActionKind::AgentMessage
+                            && !declared_channels.is_empty()
+                        {
+                            let mut has_ch = Term::from(false);
+                            if let Some(dbox) = theta.dbox_rec.as_ref()
+                                && let Some(sc_term) = record_field_opt(dbox, "scoped_channels")
+                            {
+                                // scoped_channels is mandatory Set<String> (never Option).
+                                for ch in &declared_channels {
+                                    has_ch = term_factory::or(
+                                        has_ch,
+                                        term_factory::set_member(
+                                            Term::from(Attr::new(ch)),
+                                            sc_term.clone(),
+                                        ),
+                                    );
+                                }
+                            }
+                            term_factory::or(same_plane, has_ch)
+                        } else {
+                            same_plane
+                        };
+                        asserts.push(term_factory::not(permitted_target));
+
+                        let outcome =
+                            solve_private_plane_query(bundle, env_bundle, asserts, &pp_config)
+                                .await?;
+                        match &outcome {
+                            CheckOutcome::Proved { scope } => {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                            }
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. } => {
+                                if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                    record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                                }
+                                let act_name = env_bundle.env().action().to_string();
+                                let msg = format!(
+                                    "Private agent `{}` in workspace `{ws}` can perform cross-plane A2A `{act_name}` outside private plane `{ws}`",
+                                    priv_a.agent_id
+                                );
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Network,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:private_agent_cross_plane_a2a:{}:{act_name}",
+                                        priv_a.agent_id
+                                    ),
+                                    msg,
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                            CheckOutcome::Unknown { reason } => {
+                                eval.warnings.push(format!(
+                                    "P1 A2A returned unknown for `{}`: {reason}",
+                                    priv_a.agent_id
+                                ));
+                                let act_name = env_bundle.env().action().to_string();
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Network,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:private_agent_cross_plane_a2a:{}:{act_name}",
+                                        priv_a.agent_id
+                                    ),
+                                    format!("P1 A2A inconclusive: {reason}"),
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    EnvActionKind::ShellSpawn => {
+                        if is_shell_spawn_exempted(static_exemptions, ws, &priv_a.agent_id) {
+                            continue;
+                        }
+                        let mut asserts = Vec::new();
+                        let theta = build_theta_reg_asserts(env_bundle, reg, ws, None, None);
+                        asserts.extend(theta.asserts);
+                        let p_bind = bind_principal_term(
+                            env_bundle.symenv(),
+                            priv_a,
+                            ws,
+                            theta.dbox_rec.as_ref(),
+                        )
+                        .map_err(Error::ConfigParse)?;
+                        asserts.push(p_bind);
+                        let outcome =
+                            solve_private_plane_query(bundle, env_bundle, asserts, &pp_config)
+                                .await?;
+                        match &outcome {
+                            CheckOutcome::Proved { scope } => {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                            }
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. } => {
+                                if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                    record_scope_entry(&mut eval.dimension_scopes, "private_plane.p1", scope);
+                                }
+                                let msg = format!(
+                                    "Private agent `{}` in workspace `{ws}` is permitted unconfined `shell:spawn` without physical mount exemption",
+                                    priv_a.agent_id
+                                );
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Resource,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:unconfined_shell_spawn:private:{}",
+                                        priv_a.agent_id
+                                    ),
+                                    msg,
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                            CheckOutcome::Unknown { reason } => {
+                                eval.warnings.push(format!(
+                                    "P1 shell:spawn returned unknown for `{}`: {reason}",
+                                    priv_a.agent_id
+                                ));
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Resource,
+                                    env_bundle.env_summary().clone(),
+                                    format!(
+                                        "private_plane:unconfined_shell_spawn:private:{}",
+                                        priv_a.agent_id
+                                    ),
+                                    format!("P1 shell:spawn inconclusive: {reason}"),
+                                    outcome,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // ----- P3: private agents zero shared=true external store bridge -----
+            for sh_res in &ws_shared {
+                for env_bundle in bundle.envs() {
+                    if !bundle.env_has_decision_sig(env_bundle) {
+                        continue;
+                    }
+                    let (act_kind, _) = classify_env_action(env_bundle);
+                    if !matches!(
+                        act_kind,
+                        EnvActionKind::HttpRequest
+                            | EnvActionKind::NetConnect
+                            | EnvActionKind::WebSocketConnect
+                    ) {
+                        continue;
+                    }
+                    let (m_target, used_comp) = match_resource_for_env_term(
+                        env_bundle,
+                        sh_res,
+                        None,
+                        GlobApproxMode::OverApproxTarget,
+                    );
+                    if m_target == Term::from(false) {
+                        continue;
+                    }
+                    let mut asserts = Vec::new();
+                    let theta = build_theta_reg_asserts(env_bundle, reg, ws, None, None);
+                    asserts.extend(theta.asserts);
+                    let p_bind = bind_principal_term(
+                        env_bundle.symenv(),
+                        priv_a,
+                        ws,
+                        theta.dbox_rec.as_ref(),
+                    )
+                    .map_err(Error::ConfigParse)?;
+                    asserts.push(p_bind);
+                    asserts.push(m_target);
+
+                    let mut outcome =
+                        solve_private_plane_query(bundle, env_bundle, asserts, &pp_config).await?;
+                    if used_comp
+                        && matches!(
+                            outcome,
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. }
+                        )
+                    {
+                        outcome = refine_composite_target_with_smt_regex(
+                            bundle, env_bundle, reg, ws, priv_a, sh_res, &pp_config,
+                        )
+                        .await?;
+                    }
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p3", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p3", scope);
+                            }
+                            let msg = format!(
+                                "Private agent `{}` in workspace `{ws}` can bridge to shared store `{}` via `{}`",
+                                priv_a.agent_id,
+                                sh_res.id,
+                                env_bundle.env_summary().action
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Network,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:shared_store_bridge:{}:{}",
+                                    priv_a.agent_id, sh_res.id
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P3 returned unknown for `{}` -> `{}`: {reason}",
+                                priv_a.agent_id, sh_res.id
+                            ));
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Network,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:shared_store_bridge:{}:{}",
+                                    priv_a.agent_id, sh_res.id
+                                ),
+                                format!("P3 inconclusive: {reason}"),
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // ----- P2: public/wildcard agents zero exclusive_private & private_endpoint access -----
+        for pub_a in &pub_principals {
+            for env_bundle in bundle.envs() {
+                if !bundle.env_has_decision_sig(env_bundle) {
+                    continue;
+                }
+                let (act_kind, _) = classify_env_action(env_bundle);
+                if act_kind == EnvActionKind::ShellSpawn
+                    && !is_shell_spawn_exempted(static_exemptions, ws, &pub_a.agent_id)
+                {
+                    let mut asserts = Vec::new();
+                    let theta = build_theta_reg_asserts(env_bundle, reg, ws, None, None);
+                    asserts.extend(theta.asserts);
+                    let p_bind = bind_principal_term(
+                        env_bundle.symenv(),
+                        pub_a,
+                        ws,
+                        theta.dbox_rec.as_ref(),
+                    )
+                    .map_err(Error::ConfigParse)?;
+                    asserts.push(p_bind);
+                    let outcome =
+                        solve_private_plane_query(bundle, env_bundle, asserts, &pp_config).await?;
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                            }
+                            let msg = format!(
+                                "Public/wildcard agent `{}` in workspace `{ws}` is permitted unconfined `shell:spawn` without physical mount exemption",
+                                pub_a.label
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:unconfined_shell_spawn:public:{}",
+                                    pub_a.label
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P2 shell:spawn returned unknown for `{}`: {reason}",
+                                pub_a.label
+                            ));
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:unconfined_shell_spawn:public:{}",
+                                    pub_a.label
+                                ),
+                                format!("P2 shell:spawn inconclusive: {reason}"),
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+
+                if !matches!(
+                    act_kind,
+                    EnvActionKind::FsRead
+                        | EnvActionKind::FsWrite
+                        | EnvActionKind::FsDelete
+                        | EnvActionKind::FsMove
+                        | EnvActionKind::FsOther
+                        | EnvActionKind::ShellExec
+                        | EnvActionKind::ShellSpawn
+                        | EnvActionKind::HttpRequest
+                        | EnvActionKind::NetConnect
+                        | EnvActionKind::WebSocketConnect
+                        | EnvActionKind::McpCall
+                        | EnvActionKind::NamespacedMcp
+                ) {
+                    continue;
+                }
+
+                for excl_res in &all_excl_or_priv_ep {
+                    let mut asserts = Vec::new();
+                    let peer_var = make_fs_move_peer_var(env_bundle, &mut asserts);
+                    let (m_target, used_comp) = match_resource_for_env_term(
+                        env_bundle,
+                        excl_res,
+                        peer_var.as_ref(),
+                        GlobApproxMode::OverApproxTarget,
+                    );
+                    if m_target == Term::from(false) {
+                        continue;
+                    }
+                    let theta =
+                        build_theta_reg_asserts(env_bundle, reg, ws, peer_var.as_ref(), None);
+                    asserts.extend(theta.asserts);
+                    let p_bind = bind_principal_term(
+                        env_bundle.symenv(),
+                        pub_a,
+                        ws,
+                        theta.dbox_rec.as_ref(),
+                    )
+                    .map_err(Error::ConfigParse)?;
+                    asserts.push(p_bind);
+                    asserts.push(m_target);
+
+                    let mut outcome =
+                        solve_private_plane_query(bundle, env_bundle, asserts, &pp_config).await?;
+                    if used_comp
+                        && matches!(
+                            outcome,
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. }
+                        )
+                    {
+                        outcome = refine_composite_target_with_smt_regex(
+                            bundle, env_bundle, reg, ws, pub_a, excl_res, &pp_config,
+                        )
+                        .await?;
+                    }
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                            }
+                            let msg = format!(
+                                "Public/wildcard agent `{}` in workspace `{ws}` can access exclusive/private-endpoint resource `{}` via `{}`",
+                                pub_a.label,
+                                excl_res.id,
+                                env_bundle.env_summary().action
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:public_access_to_exclusive_resource:{}:{}",
+                                    pub_a.label, excl_res.id
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P2 returned unknown for `{}` -> `{}`: {reason}",
+                                pub_a.label, excl_res.id
+                            ));
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:public_access_to_exclusive_resource:{}:{}",
+                                    pub_a.label, excl_res.id
+                                ),
+                                format!("P2 inconclusive: {reason}"),
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Over-approx wildcard P2 pass when >6 wildcard entries prevented eager enumeration.
+        if need_wildcard_overapprox {
+            for env_bundle in bundle.envs() {
+                if !bundle.env_has_decision_sig(env_bundle) {
+                    continue;
+                }
+                for excl_res in &all_excl_or_priv_ep {
+                    let (outcome, witness_opt) = check_p2_overapprox_wildcards_for_env(
+                        bundle,
+                        env_bundle,
+                        reg,
+                        ws,
+                        excl_res,
+                        &exact_ids,
+                        &policy_agent_lits,
+                        &pp_config,
+                    )
+                    .await?;
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                            }
+                            let w_label = witness_opt.unwrap_or_else(|| "wildcard".to_string());
+                            let msg = format!(
+                                "Wildcard intersection agent `{w_label}` in workspace `{ws}` can access exclusive/private-endpoint resource `{}` via `{}`",
+                                excl_res.id,
+                                env_bundle.env_summary().action
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:public_access_to_exclusive_resource:{w_label}:{}",
+                                    excl_res.id
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P2 wildcard over-approx inconclusive for `{}`: {reason}",
+                                excl_res.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // ----- P4: Dual-block JoinedProxySolver zero overlapping mutable fs bridge -----
+        let mut_envs: Vec<&CompiledEnvBundle> = bundle
+            .envs()
+            .iter()
+            .filter(|e| {
+                bundle.env_has_decision_sig(e)
+                    && matches!(
+                        classify_env_action(e).0,
+                        EnvActionKind::FsWrite | EnvActionKind::FsMove | EnvActionKind::FsDelete
+                    )
+                    && *e.decision_term(DecisionMode::HostStrict) != Term::from(false)
+            })
+            .collect();
+        let touch_envs: Vec<&CompiledEnvBundle> = bundle
+            .envs()
+            .iter()
+            .filter(|e| {
+                bundle.env_has_decision_sig(e)
+                    && matches!(
+                        classify_env_action(e).0,
+                        EnvActionKind::FsRead
+                            | EnvActionKind::FsWrite
+                            | EnvActionKind::FsMove
+                            | EnvActionKind::FsDelete
+                    )
+                    && *e.decision_term(DecisionMode::HostStrict) != Term::from(false)
+            })
+            .collect();
+
+        if !priv_principals.is_empty() && (!pub_principals.is_empty() || need_wildcard_overapprox) {
+            let mut reported_p4_ws = false;
+            for env_mut in &mut_envs {
+                if reported_p4_ws {
+                    break;
+                }
+                for env_touch in &touch_envs {
+                    if reported_p4_ws {
+                        break;
+                    }
+                    let same_action = env_mut.env().action() == env_touch.env().action();
+                    if !pub_principals.is_empty() {
+                        let directions: Vec<(&[PrincipalSpec], &[PrincipalSpec], &str)> =
+                            if same_action {
+                                vec![(&priv_principals, &pub_principals, "private-mut/public-touch")]
+                            } else {
+                                vec![
+                                    (&priv_principals, &pub_principals, "private-mut/public-touch"),
+                                    (&pub_principals, &priv_principals, "public-mut/private-touch"),
+                                ]
+                            };
+                        for (mut_ps, touch_ps, dir_label) in directions {
+                            let (hit, scope_opt) = check_p4_action_pair(
+                                bundle, env_mut, env_touch, reg, ws, mut_ps, touch_ps, dir_label,
+                                &pp_config,
+                            )
+                            .await?;
+                            if let Some(ref s) = scope_opt {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p4", s);
+                            }
+                            if let Some((p_shared, outcome)) = hit {
+                                let is_unknown = matches!(outcome, CheckOutcome::Unknown { .. });
+                                let msg = if is_unknown {
+                                    format!("P4 check inconclusive in workspace `{ws}`: {outcome:?}")
+                                } else {
+                                    format!(
+                                        "Overlapping mutable filesystem bridge in workspace `{ws}` ({dir_label}, `{}` <-> `{}`): shared path `{p_shared}`",
+                                        env_mut.env_summary().action,
+                                        env_touch.env_summary().action,
+                                    )
+                                };
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Resource,
+                                    env_mut.env_summary().clone(),
+                                    format!("private_plane:overlapping_mutable_fs_bridge:{ws}"),
+                                    msg,
+                                    outcome,
+                                    Vec::new(),
+                                );
+                                if !is_unknown {
+                                    reported_p4_ws = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !reported_p4_ws && need_wildcard_overapprox {
+                        let wc_dirs: Vec<bool> = if same_action {
+                            vec![false]
+                        } else {
+                            vec![false, true]
+                        };
+                        for wildcard_is_mut in wc_dirs {
+                            let (hit, scope_opt) = check_p4_overapprox_wildcards_for_pair(
+                                bundle,
+                                env_mut,
+                                env_touch,
+                                reg,
+                                ws,
+                                &priv_principals,
+                                wildcard_is_mut,
+                                &exact_ids,
+                                &policy_agent_lits,
+                                &pp_config,
+                            )
+                            .await?;
+                            if let Some(ref s) = scope_opt {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p4", s);
+                            }
+                            if let Some((w_id, p_shared, outcome)) = hit {
+                                let is_unknown = matches!(outcome, CheckOutcome::Unknown { .. });
+                                let dir_label = if wildcard_is_mut {
+                                    "wildcard-mut/private-touch"
+                                } else {
+                                    "private-mut/wildcard-touch"
+                                };
+                                let msg = if is_unknown {
+                                    format!(
+                                        "P4 wildcard over-approx inconclusive in workspace `{ws}`: {outcome:?}"
+                                    )
+                                } else {
+                                    format!(
+                                        "Overlapping mutable filesystem bridge in workspace `{ws}` ({dir_label}, wildcard witness `{w_id}`, `{}` <-> `{}`): shared path `{p_shared}`",
+                                        env_mut.env_summary().action,
+                                        env_touch.env_summary().action,
+                                    )
+                                };
+                                push_private_plane_issue(
+                                    &mut eval,
+                                    PerimeterDimension::Resource,
+                                    env_mut.env_summary().clone(),
+                                    format!("private_plane:overlapping_mutable_fs_bridge:{ws}"),
+                                    msg,
+                                    outcome,
+                                    Vec::new(),
+                                );
+                                if !is_unknown {
+                                    reported_p4_ws = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cross-workspace P2 checks (W' not in resource's declared workspace scope).
+    for excl_res in &all_excl_or_priv_ep {
+        if resource_is_global(excl_res) {
+            continue;
+        }
+        for other_ws in &all_ws {
+            if resource_in_workspace(excl_res, other_ws) {
+                continue;
+            }
+            let mut cross_agents: Vec<PrincipalSpec> = reg
+                .agents
+                .iter()
+                .filter(|a| {
+                    !a.id.is_empty() && !is_wildcard_agent_id(&a.id) && agent_in_workspace(a, other_ws)
+                })
+                .map(|a| build_exact_spec(a, other_ws))
+                .collect();
+            let (cross_pub_principals, cross_need_overapprox) =
+                pub_principals_cache.get(other_ws).cloned().unwrap_or_default();
+            let mut seen_cross: BTreeSet<String> =
+                cross_agents.iter().map(|a| a.agent_id.clone()).collect();
+            for p in cross_pub_principals {
+                if seen_cross.insert(p.agent_id.clone()) {
+                    cross_agents.push(p);
+                }
+            }
+            for cross_a in &cross_agents {
+                for env_bundle in bundle.envs() {
+                    if !bundle.env_has_decision_sig(env_bundle) {
+                        continue;
+                    }
+                    let mut asserts = Vec::new();
+                    let peer_var = make_fs_move_peer_var(env_bundle, &mut asserts);
+                    let (m_target, used_comp) = match_resource_for_env_term(
+                        env_bundle,
+                        excl_res,
+                        peer_var.as_ref(),
+                        GlobApproxMode::OverApproxTarget,
+                    );
+                    if m_target == Term::from(false) {
+                        continue;
+                    }
+                    let theta =
+                        build_theta_reg_asserts(env_bundle, reg, other_ws, peer_var.as_ref(), None);
+                    asserts.extend(theta.asserts);
+                    let p_bind = bind_principal_term(
+                        env_bundle.symenv(),
+                        cross_a,
+                        other_ws,
+                        theta.dbox_rec.as_ref(),
+                    )
+                    .map_err(Error::ConfigParse)?;
+                    asserts.push(p_bind);
+                    asserts.push(m_target);
+
+                    let mut outcome =
+                        solve_private_plane_query(bundle, env_bundle, asserts, &pp_config).await?;
+                    if used_comp
+                        && matches!(
+                            outcome,
+                            CheckOutcome::Counterexample { .. }
+                            | CheckOutcome::SymbolicSat { .. }
+                        )
+                    {
+                        outcome = refine_composite_target_with_smt_regex(
+                            bundle, env_bundle, reg, other_ws, cross_a, excl_res, &pp_config,
+                        )
+                        .await?;
+                    }
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                            }
+                            let msg = format!(
+                                "Cross-workspace agent `{}` in workspace `{other_ws}` can access exclusive/private-endpoint resource `{}` via `{}`",
+                                cross_a.agent_id,
+                                excl_res.id,
+                                env_bundle.env_summary().action
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:public_access_to_exclusive_resource:{}:{}",
+                                    cross_a.agent_id, excl_res.id
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P2 cross-workspace returned unknown for `{}` ({other_ws}) -> `{}`: {reason}",
+                                cross_a.agent_id, excl_res.id
+                            ));
+                        }
+                    }
+                }
+            }
+            if cross_need_overapprox {
+                for env_bundle in bundle.envs() {
+                    if !bundle.env_has_decision_sig(env_bundle) {
+                        continue;
+                    }
+                    let (outcome, witness_opt) = check_p2_overapprox_wildcards_for_env(
+                        bundle,
+                        env_bundle,
+                        reg,
+                        other_ws,
+                        excl_res,
+                        &exact_ids,
+                        &policy_agent_lits,
+                        &pp_config,
+                    )
+                    .await?;
+                    match &outcome {
+                        CheckOutcome::Proved { scope } => {
+                            record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                        }
+                        CheckOutcome::Counterexample { .. }
+                        | CheckOutcome::SymbolicSat { .. } => {
+                            if let CheckOutcome::SymbolicSat { scope, .. } = &outcome {
+                                record_scope_entry(&mut eval.dimension_scopes, "private_plane.p2", scope);
+                            }
+                            let w_label = witness_opt.unwrap_or_else(|| "wildcard".to_string());
+                            let msg = format!(
+                                "Cross-workspace wildcard intersection agent `{w_label}` in workspace `{other_ws}` can access exclusive/private-endpoint resource `{}` via `{}`",
+                                excl_res.id,
+                                env_bundle.env_summary().action
+                            );
+                            push_private_plane_issue(
+                                &mut eval,
+                                PerimeterDimension::Resource,
+                                env_bundle.env_summary().clone(),
+                                format!(
+                                    "private_plane:public_access_to_exclusive_resource:{w_label}:{}",
+                                    excl_res.id
+                                ),
+                                msg,
+                                outcome,
+                                Vec::new(),
+                            );
+                        }
+                        CheckOutcome::Unknown { reason } => {
+                            eval.warnings.push(format!(
+                                "P2 cross-workspace wildcard over-approx inconclusive in `{other_ws}` for `{}`: {reason}",
+                                excl_res.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(eval)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -13390,7 +18597,7 @@ max_bits = 8.0
         );
         assert!(
             impact
-                .retained_metadata_fields
+                .proof_relevant_fields
                 .contains(&"registry.agents.endpoint".to_string())
         );
         assert!(

@@ -15,9 +15,9 @@ use serde::Deserialize;
 use crate::perimeter::{
     BundleDocumentSpan, BundlePolicyDocument, BundleRuntimeControls, PerimeterConfig,
     RegistryConsistencyConfig, annotate_findings_with_document_spans,
-    annotate_perimeter_report_with_document_spans, check_data_perimeter,
+    annotate_perimeter_report_with_document_spans, check_data_perimeter_with_cached_private_plane,
     check_policy_bindings_consistency_findings, check_policy_bindings_consistency_into_perimeter,
-    run_static_defect_checks_with_warnings,
+    evaluate_private_plane_consistency, run_static_defect_checks_with_warnings,
 };
 use crate::presets::{
     check_bundle_schema_compatibility, get_preset, grimsel_schema_snapshot,
@@ -952,7 +952,13 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
             .ok_or_else(|| Error::InvalidArgs("missing perimeter configuration".into()))?;
             let bundle =
                 CompiledDogwoodBundle::from_source(&src, &service_schema, &policy_schema, &config)?;
-            let mut report = check_data_perimeter(&bundle, &perimeter_cfg, &config).await?;
+            let mut report = check_data_perimeter_with_cached_private_plane(
+                &bundle,
+                &perimeter_cfg,
+                &config,
+                None,
+            )
+            .await?;
             let using_bundle_source = cli_bundle.as_ref().is_some_and(|b| {
                 args.policy.is_none() || b.assembled_source.as_deref() == Some(src.as_str())
             });
@@ -1103,8 +1109,28 @@ pub async fn execute(cli: Cli) -> Result<(i32, String)> {
                     source,
                 })?;
             }
+            let cached_private_plane = match perimeter_cfg.as_ref() {
+                Some(p)
+                    if p.static_exemptions.is_empty()
+                        && p.registry
+                            .as_ref()
+                            .is_some_and(RegistryConsistencyConfig::has_private_plane_declarations) =>
+                {
+                    let reg = p.registry.as_ref().expect("checked is_some");
+                    Some(evaluate_private_plane_consistency(&bundle, reg, &config).await?)
+                }
+                _ => None,
+            };
             let mut perimeter = match perimeter_cfg.as_ref() {
-                Some(p) => Some(check_data_perimeter(&bundle, p, &config).await?),
+                Some(p) => Some(
+                    check_data_perimeter_with_cached_private_plane(
+                        &bundle,
+                        p,
+                        &config,
+                        cached_private_plane.as_ref(),
+                    )
+                    .await?,
+                ),
                 None => None,
             };
             let using_bundle_source = cli_bundle.as_ref().is_some_and(|b| {

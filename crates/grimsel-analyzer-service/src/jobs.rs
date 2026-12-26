@@ -10,8 +10,9 @@ use grimsel_analyzer::perimeter::{
     BundleDocumentSpan, BundlePolicyDocument, BundleRuntimeControls, PerimeterConfig,
     RegistryConsistencyConfig, annotate_findings_with_document_spans,
     annotate_perimeter_report_with_document_spans, canonical_bundle_inputs_digest,
-    canonicalize_effective_roles, check_data_perimeter, check_policy_bindings_consistency_findings,
-    check_policy_bindings_consistency_into_perimeter, run_static_defect_checks_with_warnings,
+    canonicalize_effective_roles, check_data_perimeter_with_cached_private_plane,
+    check_policy_bindings_consistency_findings, check_policy_bindings_consistency_into_perimeter,
+    evaluate_private_plane_consistency, run_static_defect_checks_with_warnings,
 };
 use grimsel_analyzer::presets::{
     cedar_schemas_equivalent, check_bundle_schema_compatibility, event_schemas_equivalent,
@@ -1591,7 +1592,7 @@ impl JobManager {
             .as_ref()
             .map(BundleRuntimeControls::canonicalized);
         let key_input = CacheKeyInput {
-            version: "v5",
+            version: "v6",
             kind: req.kind,
             model_hash: model_hash.as_deref(),
             verification_declined,
@@ -2688,10 +2689,30 @@ async fn execute_analyze(
                 78,
                 "checking 4D Agentic Data Perimeter",
             );
-            let mut report = Box::pin(check_data_perimeter(
+            let cached_private_plane = if perim_cfg.static_exemptions.is_empty()
+                && perim_cfg
+                    .registry
+                    .as_ref()
+                    .is_some_and(RegistryConsistencyConfig::has_private_plane_declarations)
+            {
+                let reg = perim_cfg.registry.as_ref().expect("checked is_some");
+                Some(
+                    Box::pin(evaluate_private_plane_consistency(
+                        &bundle,
+                        reg,
+                        &input.analysis_config,
+                    ))
+                    .await
+                    .map_err(|err| map_symcc_error(&err))?,
+                )
+            } else {
+                None
+            };
+            let mut report = Box::pin(check_data_perimeter_with_cached_private_plane(
                 &bundle,
                 perim_cfg,
                 &input.analysis_config,
+                cached_private_plane.as_ref(),
             ))
             .await
             .map_err(|err| map_symcc_error(&err))?;
@@ -2820,10 +2841,11 @@ async fn execute_perimeter(
         40,
         "verifying 4D Agentic Data Perimeter",
     );
-    let mut report = Box::pin(check_data_perimeter(
+    let mut report = Box::pin(check_data_perimeter_with_cached_private_plane(
         &bundle,
         perim_cfg,
         &input.analysis_config,
+        None,
     ))
     .await
     .map_err(|err| map_symcc_error(&err))?;
